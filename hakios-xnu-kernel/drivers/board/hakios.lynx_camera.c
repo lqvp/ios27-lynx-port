@@ -866,11 +866,12 @@ sensor_power(const struct sensor_info *s, bool on)
 				}
 			}
 		}
+		/* Stock DT power order is rails, reset release, then MCLK. */
+		reset_line(s->bus, s->reset_pin, true);
+		delay_for_interval(1, NSEC_PER_MSEC);
 		mclk_on(s->mclk);
 		mclk_sample(s);
-		/* Sony wants the master clock stable before the reset line lets go. */
 		delay_for_interval(1, NSEC_PER_MSEC);
-		reset_line(s->bus, s->reset_pin, true);
 		lynx_tlog("lynx_cam: %s reset pin dat 0x%x con 0x%x\n", s->name, rd(pins + s->bus->bank + 4), rd(pins + s->bus->bank));
 		delay_for_interval(final_delay_override ? final_delay_override : s->final_delay_ms, NSEC_PER_MSEC);
 		return true;
@@ -1327,6 +1328,22 @@ cam_clock_on(vm_offset_t cmu_csis)
 	lynx_tlog("lynx_cam: BOOT pll con0 lf/sh0/1/2/3/spare: %x %x %x %x %x %x; mux/div/gate/qch/dbgmux/dbgdiv raw %x/%x/%x/%x/%x/%x\n",
 	    rd(cmu + 0x100), rd(cmu + 0x140), rd(cmu + 0x180), rd(cmu + 0x1c0), rd(cmu + 0x200), rd(cmu + 0x240),
 	    rd(cmu + 0x1014), rd(cmu + 0x1818), rd(cmu + 0x203c), rd(cmu + 0x3008), rd(cmu + 0x5014), rd(cmu + 0x5818));
+	/* The shared PLLs come up disabled (con0 bit31 clear) in this boot chain,
+	 * so every CLKCMU parent collapses to oscclk and CSIS_NOC runs at ~2.6 MHz:
+	 * far too slow for the 4-lane data path. Lock SHARED2 at 832 MHz so
+	 * shared2_div2/5 gives ~83 MHz, matching stock's ~80 MHz NOC clock. */
+	{
+		uint32_t con0 = rd(cmu + 0x1c0);              /* PLL_CON0_PLL_SHARED2 */
+		if (!(con0 & (1u << 31))) {
+			wr(cmu + 0x1cc, (32u << 16) | (1u << 8) | 0);   /* CON3: mdiv 32, pdiv 1, sdiv 0 -> 832 MHz */
+			wr(cmu + 0x1c0, (1u << 31) | 0x10u);        /* enable + keep the PLL output mux set */
+			for (int i = 0; i < 2000 && !(rd(cmu + 0x1c0) & (1u << 29)); i++) {
+				delay_for_interval(1, NSEC_PER_USEC);
+			}
+			lynx_tlog("lynx_cam: pll_shared2 con0 %x con3 %x lock %s\n", rd(cmu + 0x1c0), rd(cmu + 0x1cc),
+			    (rd(cmu + 0x1c0) & (1u << 29)) ? "yes" : "NO");
+		}
+	}
 	uint32_t before_mux = rd(cmu + CLK_CON_MUX_CIS_NOC);
 	uint32_t before_div = rd(cmu + CLK_CON_DIV_CIS_NOC);
 	uint32_t before_gate = rd(cmu + CLK_CON_GAT_CIS_NOC);
@@ -1673,8 +1690,9 @@ cam_capture_front(void)
 	if (bootarg_cam_pattern) {
 		(void)hsi2c_write16v8(SENSOR_ADDR, 0x0601, 1);      /* solid test pattern */
 	}
-	/* Stock's kprobe-captured stream-on protocol: grouped-parameter hold,
-	 * 0x3004=0, release, 0x0138=1, then stream. The OSCS table omits all of it. */
+	/* Stock waits ~64ms after the mode table before the grouped-parameter
+	 * protocol (kprobe timestamps): the sensor PLL locks during that gap. */
+	delay_for_interval(70, NSEC_PER_MSEC);
 	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 1);
 	(void)hsi2c_write16v8(SENSOR_ADDR, 0x3004, 0);
 	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 0);
