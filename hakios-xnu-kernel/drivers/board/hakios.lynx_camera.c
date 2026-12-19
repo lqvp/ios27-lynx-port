@@ -1418,8 +1418,12 @@ cam_clock_on(vm_offset_t cmu_csis)
 	for (int i = 0; i < 1000 && (rd(cmu + CLK_CON_MUX_CIS_NOC) & (1u << 16)); i++) {
 		delay_for_interval(1, NSEC_PER_USEC);
 	}
-	/* The divider stays at its boot value 5: that is what the retail kernel
-	 * runs the NOC clock at, and the link receives nothing with it forced to /1. */
+	/* Stock's CSIS clock chain, measured on the retail kernel through debugfs:
+	 * shared2 (798.72 MHz) /2 fixed = 399.36, CLKCMU divider register 2 (/3) =
+	 * 133.12 MHz into CMU_CSIS, internal /2 = the 66.56 MHz NOCP the blocks run
+	 * at. The boot divider value 5 halves that to 33 MHz: too slow to drain four
+	 * 906 Mbps lanes. */
+	rmw(cmu + CLK_CON_DIV_CIS_NOC, 0xfu, 2u);
 	for (int i = 0; i < 1000 && (rd(cmu + CLK_CON_DIV_CIS_NOC) & (1u << 16)); i++) {
 		delay_for_interval(1, NSEC_PER_USEC);
 	}
