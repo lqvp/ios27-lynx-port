@@ -2006,26 +2006,32 @@ cam_capture_front(void)
 		lynx_tlog("lynx_camcap: SENSOR FRAME COUNTER %02x -> %02x -> %02x (moving means the sensor emits)\n", fa, fb, fc);
 	}
 	{
-		/* Clock-path matrix: stock enables GATE_DFTMUX_CMU_CIS_CLKn after the
-		 * rate set, a clock we otherwise never touch. Its hw register is the
-		 * DMYQCH at 0x3008-ish and the debug mux/div pair sits at 0x5014/0x5818.
-		 * Try the plausible values one at a time and read the sensor's frame
-		 * counter after each: a moving counter convicts the clock path. */
-		static const struct { uint32_t qch, dbgmux, dbgdiv; } trial[] = {
-			{ 2, 2, 2 }, { 1, 2, 2 }, { 3, 2, 2 }, { 0, 2, 2 },
-			{ 2, 0, 2 }, { 2, 0, 0 }, { 1, 0, 0 }, { 3, 0, 0 },
-		};
-		for (unsigned t = 0; t < sizeof(trial) / sizeof(trial[0]); t++) {
+		/* The one clock-path element stock drives and we do not: GATE_DFTMUX,
+		 * whose hardware register is the CIS_CLKn DMYQCH. Try the plausible
+		 * qch values one at a time, restore after each, then try stronger
+		 * pad drive. The sensor frame counter is the verdict. */
+		uint32_t save_qch = rd(cmu + cam_s->mclk->qch);
+		uint32_t save_pin = rd(pins + cam_s->mclk->bank);
+		static const uint32_t qv[] = { 1, 3, 0, 2 };
+		for (unsigned t = 0; t < sizeof(qv) / sizeof(qv[0]); t++) {
 			uint8_t x0 = 0, x1 = 0;
-			wr(cmu + cam_s->mclk->qch, trial[t].qch);
-			wr(cmu + cam_s->mclk->mux + 0x4000, trial[t].dbgmux);
-			wr(cmu + cam_s->mclk->div + 0x4000, trial[t].dbgdiv);
+			wr(cmu + cam_s->mclk->qch, qv[t]);
 			delay_for_interval(20, NSEC_PER_MSEC);
 			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x0, 1);
 			delay_for_interval(150, NSEC_PER_MSEC);
 			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x1, 1);
-			lynx_tlog("lynx_camcap: CLKTRIAL qch %x dbgmux %x dbgdiv %x -> fc %02x/%02x%s\n",
-			    trial[t].qch, trial[t].dbgmux, trial[t].dbgdiv, x0, x1, x0 != x1 ? " MOVED" : "");
+			lynx_tlog("lynx_camcap: CLKTRIAL qch %x -> fc %02x/%02x%s\n", qv[t], x0, x1, x0 != x1 ? " MOVED" : "");
+			wr(cmu + cam_s->mclk->qch, save_qch);
+		}
+		{
+			uint8_t x0 = 0, x1 = 0;
+			wr(pins + cam_s->mclk->bank, (save_pin & ~0xfu) | 2u | (3u << 6));
+			delay_for_interval(20, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x0, 1);
+			delay_for_interval(150, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x1, 1);
+			lynx_tlog("lynx_camcap: CLKTRIAL drv3 -> fc %02x/%02x%s\n", x0, x1, x0 != x1 ? " MOVED" : "");
+			wr(pins + cam_s->mclk->bank, save_pin);
 		}
 	}
 	lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
