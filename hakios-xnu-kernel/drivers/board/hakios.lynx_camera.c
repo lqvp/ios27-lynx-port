@@ -1566,16 +1566,19 @@ cam_clock_on(vm_offset_t cmu_csis)
 	/* The single DT clock is the CSIS NOC source, but the diagnostic touches the link
 	 * wrappers, EBUF, WDMA and sysreg directly. Force their leaf clocks and request the
 	 * matching QCHs; otherwise the first PHY lane store aborts the SoC. */
+	/* Every MIPI PHY link wrapper, not just 4 and 5: the main sensor's lanes
+	 * live in slave 1, and an unclocked wrapper silently drops the lane writes
+	 * (the readback stays zero). */
 	static const uint32_t csis_gates[] = {
 		0x2014,                         /* C2_CSIS */
 		0x2018,                         /* CSIS DMA */
 		0x201c,                         /* EBUF */
-		0x207c, 0x2080,                 /* MIPI PHY link wrappers 4 and 5 */
+		0x206c, 0x2070, 0x2074, 0x2078, 0x207c, 0x2080, 0x2084, 0x2088,
 		0x2118,                         /* SYSREG */
 	};
 	static const uint32_t csis_qchs[] = {
 		0x3050, 0x3054, 0x3058,         /* C2/CSIS DMA/EBUF */
-		0x30c0, 0x30c4,                 /* PHY link wrappers 4 and 5 */
+		0x30b0, 0x30b4, 0x30b8, 0x30bc, 0x30c0, 0x30c4, 0x30c8, 0x30cc,
 		0x3100, 0x3120,                 /* host interface/SYSREG */
 	};
 	for (unsigned int i = 0; i < sizeof(csis_gates) / sizeof(csis_gates[0]); i++) {
@@ -1691,7 +1694,9 @@ cam_link_start(vm_offset_t link)
 static void
 cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64_t phys, uint32_t link_id)
 {
-	vm_offset_t wdma = dma + CSIS_WDMA_CTX0;
+	/* Stock's cold-open capture writes the streaming channel at dma + 0x2000
+	 * for the link-1 main sensor (contexts are per-link slots, not one base). */
+	vm_offset_t wdma = dma + (link_id == 1 ? 0x2000 : CSIS_WDMA_CTX0);
 	vm_offset_t ch = wdma + CSIS_WDMA_CH0;
 
 	/* Stock's live stream-on sequence, recovered with a frida ioctl trace of the
@@ -1710,7 +1715,7 @@ cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64
 	wr(sysreg + 0x414, 0);
 	wr(sysreg + 0x430, 1);
 	wr(sysreg + 0x408, 0);
-	rmw(sysreg + 0x488, 0, 1u << (8 + link_id));                 /* stock: 0x200 for the main on link 1 */
+	rmw(sysreg + 0x488, 0, (1u << (8 + link_id)) | (1u << link_id));   /* stock: 0x200 for the main on link 1; both positions, cheap insurance */
 	/* Stock's cold-open ebuf program for the streaming link. */
 	wr(ebuf + 0x00, 2);
 	wr(ebuf + 0x04, 2);
@@ -2037,6 +2042,19 @@ cam_capture_front(void)
 	lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
 		    stream_ok ? "" : "unread ", stream, gpio_alive ? ((rd(gpio_alive + 0x24) >> 6) & 1) : 9,
 		    rd(cmu + mclk_front.mux), rd(cmu + mclk_front.div));
+	{
+		/* Stock's cold-open order, transcribed: after the sensor is streaming the
+		 * CSI is cycled off and on and the WDMA control word is rewritten. The
+		 * first data can only flow once this dance completes. */
+		wr(link + 0x04, rd(link + 0x04) & ~1u);
+		delay_for_interval(100, NSEC_PER_USEC);
+		wr(link + 0x04, rd(link + 0x04) | 1u);
+		vm_offset_t wch = dma + (cam_link_id == 1 ? 0x2000 : CSIS_WDMA_CTX0) + CSIS_WDMA_CH0;
+		wr(wch + 0x000, 0xf82);
+		wr(wch + 0x000, 0xf83);
+		lynx_tlog("lynx_camcap: post-stream CSI re-enable dance done, link cmn 0x%x wdma ctrl 0x%x\n", rd(link + 0x04), rd(wch));
+	}
+
 		/* Dump registers where stock reads non-zero but the OSCS table never
 		 * writes, so they can be diffed against the stock runtime values. */
 		static const uint16_t sus_regs[] = {
@@ -2137,6 +2155,16 @@ cam_capture_front(void)
 	}
 	if (bootarg_cam_waitms) {
 		delay_for_interval(bootarg_cam_waitms, NSEC_PER_MSEC);
+	}
+	{
+		uint8_t q0 = 0, q1 = 0;
+		(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &q0, 1);
+		lynx_tlog("lynx_camcap: pre-poll fc %02x; lanes: c50 %x d50 %x e50 %x; sysreg500 %x\n", q0,
+		    rd(phy + 0x1c50), rd(phy + 0x1d50), rd(phy + 0x1e50), rd(sysreg + 0x500));
+		lynx_tlog("lynx_camcap: phy write-readback: c00 %x c04 %x c08 %x c34 %x c64 %x bias0 %x bias8 %x\n",
+		    rd(phy + 0x1c00), rd(phy + 0x1c04), rd(phy + 0x1c08), rd(phy + 0x1c34), rd(phy + 0x1c64),
+		    rd(phy + 0x1000), rd(phy + 0x1008));
+		(void)q1;
 	}
 	for (int round = 0; round < 6; round++) {
 		delay_for_interval(100, NSEC_PER_MSEC);
