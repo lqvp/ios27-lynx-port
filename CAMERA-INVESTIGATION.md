@@ -1,58 +1,64 @@
 # Camera investigation state (main sensor imx787, link1)
 
-## Verified correct (bit-exact vs stock kprobe capture /tmp/cold.txt style)
-- Sensor i2c full sequence: replayed from capture, 367 entries (lynx-imx787-stock.bin)
-- Link1 config: cmn 0x204e01, ispcfg ch0 0x40=0x20ac 0x44=(1304<<16)|2312, ch1 0x50=0x120ac 0x54 same, ch2 0x60=0x2048 0x64=2312, 0x70=0x320fc, 0x74=0, 0x600=0x7fff7fff, 0x0c=0xf, 0x704=0x1f, 0x690=0x800000, 0x14/0x1c=0, 0x18=0x7f
-- Ebuf program: 0x00/0x04=2, 0x24/0x28=(H<<16)|0x242, 0x18=0x2c, 0x14=1, 0x1c=0x42, 0x20=0
-- PHY lanes at phy+0x1c00/1d00/1e00 (clk+2data), values transcribed exactly
-- sysreg: 0x408/40c/410=7 then 40c=0, 0x414=0, 0x430=1, 0x488 |= 0x200|2, 0x500 |= bit1 (+bit4 legacy)
-- WDMA streaming ctx at dma+0x2000 for link1: ctrl 0xf83, fmt 0x1e, stride 0x1400, ctx regs 0x2420/2440/2444/24c4
-- Rails: S2MPG13 LDO12=0xac, SLG ldo2=2.8V ldo7=1.2V VOUT_OK, gpios, reset sequencing
-- Clock: CIS_CLK3 oscclk/1=24.576MHz matches EXCK_FREQ 0x1893(24.58) written to sensor
-- phywrap clocks for ALL wrappers 0-7 enabled (was the bug dropping slave1 lane writes)
+## MAJOR forensic breakthroughs (2026-12-20 night)
 
-## The anomaly
-- Sensor answers i2c, accepts all writes, streaming bit reads back 1
-- Frame counter 0x0005: reads ff then 01, increments by ~1 total across 2s (barely moves)
-- Link INT_SRC0/1 = 0 (no packets, no errors), FRM_CNT = 0, camera.raw all zeros
-- PHY lane analog regs (+0x50) read 0 on xnu — no valid stock reference yet
+1. **The replay blob was misaligned the whole time**: the blob generator wrote a
+   12-byte header but the kernel reads entries at +8. Every "replay" fed the
+   sensor byte-shifted garbage. Fixed; correct blob verified (starts 0x0136=0x18).
+2. **Kernel i2c tracepoints are the correct capture tool** (not kprobe):
+   `events/i2c/i2c_write` gives adapter+address+length+full data per transfer.
+   All earlier kprobe captures were device-blind and batch-polluted.
+   The "PLL registers" 0x303/0306/0307 were pollution: the genuine imx787 init
+   never writes them.
+3. **Boot-time tracing via magisk post-fs-data.d** captures the provider's cold
+   sensor init: exactly 442 writes in 4 passes with 19ms gaps (t=13.1 at boot).
+   Artifacts on phone: /data/local/tmp/i2cboottrace-style captures.
+4. **Session-config burst** at camera-open (separate from init): 0x6930=00,
+   0x9003=14, 0x030f=7b, 0x0820=07, 0x020f=00, 0xa111=07, 0xa117=fd, 0x3005=02,
+   0x3200=43, 0x319c=01, 0x3804=00, 0x3a26=01, 0x3a27=00, 0x3a28=01.
+   Streaming begins right after, WITHOUT any 0x0100=01 write in the capture —
+   the imx787's stream-enable may be one of these (suspects: 0x3005, 0x319c,
+   0x3a26/28), not the classic 0x0100.
+
+## Verified correct (bit-exact vs capture)
+- Link1 config, ebuf program, PHY lane values at phy+0x1c00/1d00/1e00,
+  sysreg routing, WDMA ctx at dma+0x2000, rails/reset/GPIO sequencing,
+  phywrap clocks for ALL wrappers 0-7, CIS_CLK3 = oscclk 24.576MHz
+  (matches EXCK_FREQ 0x1893 = 24.58 written to sensor).
+
+## The invariant anomaly
+Sensor frame-counter behavior is IDENTICAL (ff -> 01 -> 01, one increment over
+seconds) regardless of configuration correctness — including with the verified
+correct aligned replay of the genuine boot init. Link INT_SRC/FRM_CNT all zero,
+camera.raw all zeros. Config-level fidelity does not change the outcome at all.
 
 ## Ranked remaining suspects
-1. Sensor internally inconsistent: runs ~1 frame then stalls. The capture sequence
-   has duplicate-register writes (two sub-configs); final values applied. Something
-   about the mode is internally wrong, or a dependency (batch tables?) is missing.
-2. MCLK pad drive: stock pinmux uses drv=1, we write drv=0 (fn only) — UNTESTED fix
-3. Timing subtleties in power-up/config ordering
-4. PHY analog behavior invisible to config registers
+1. **MCLK never reaches the sensor pad.** The stock clk trace enables
+   GATE_DFTMUX_CMU_CIS_CLK3 as a separate clock (HWACG_VCLK, hw
+   DFTMUX_CMU_QCH_CIS_CLK3, flags VCLK_GATE|VCLK_QCH_DIS). The vclk enable
+   semantics live in cmucal-vclk.c, NOT publicly available for gs201. We write
+   the DMYQCH registers but the DFTMUX may need a select/enable we don't know.
+   The sensor may answer i2c without mclk (unverified either way).
+2. The streaming-enable register is wrong (0x0100 may not apply to imx787;
+   no 0x0100=01 appears in any genuine capture).
+3. PHY analog behavior invisible to config registers.
+4. Missing writes between session-burst and streaming (never observed because
+   captures always catch either init or streaming, never both transitions).
 
-## Untried experiments
-- drv=1 pinmux write
-- valid stock streaming-state register dump (lwprobe1 built at /tmp/lwprobe1.c —
-  reads zeros because probe open resets/​conflicts; needs a non-invasive read path)
-- checking whether the CSI output actually toggles (impossible without test equipment)
-- replaying first-pass-only vs second-pass-only subsets of the sequence
-- verifying 0x0005 semantics on imx787 specifically
+## Concrete next steps
+- Obtain cmucal-vclk.c (ask for the gs201 kernel source drop, or extract the
+  vclk logic from the stock kernel binary — it's a module/builtin we can
+  reverse with REA tooling)
+- Test stream-enable candidates: 0x3005=02, 0x319c=01, 0x3a26/28 instead of
+  0x0100
+- Test i2c clock-dependence: kill mclk pinmux, check if i2c still answers —
+  establishes whether i2c proves clock presence at all
+- The trace capture tooling is solid now: boot-trace + open-trace from the
+  same boot gives complete coverage
 
 ## Key artifacts
-- /tmp/cold.txt — 664k-line kprobe capture (on relay + local)
-- re/camera-lynx-extract/lynx-imx787-stock.bin — replay blob (367 entries)
-- /tmp/lwprobe1.c — userspace register prober for stock (needs streaming-valid run)
-
-## Late-night addition: bus/address blindness
-The i2w kprobe logs only (off, val), not the device address. All captured writes
-are from lwis_I2C_Bus_1, but that bus carries BOTH the sensor (0x1a) and the
-eeprom (0x50). Some replay entries may be eeprom writes that legitimately NACK
-on the sensor (we ignore nacks). Next capture must include the i2c address in
-the probe (fetch the client pointer or msg addr) so sensor writes can be
-isolated cleanly.
-
-## Probe progress (late night)
-Address-aware kprobe works: dev=%x0 distinguishes devices. Findings:
-- The mode-table writes go through i2c_write_batch (NOT hooked in the
-  singles-only capture); per-frame exposure updates (0202-0205/0340-0341)
-  go through i2c_write singles.
-- Batch probe signature: x1=reg-offset x2=buf x3=size — need memory-fetch
-  decoding of the batch buffer, or hook the batch expansion helper instead.
-- Next capture plan: hook both i2c_write AND the batch path, start the trace
-  BEFORE open-cam2, use a longer open, and isolate the sensor device pointer.
-  Then the replay blob can be built address-clean.
+- /tmp/i2cboottrace.txt — boot-time provider init trace (442 entries)
+- /tmp/i2cold*.txt, /tmp/i2cboot.txt — session captures
+- re/camera-lynx-extract/lynx-imx787-stock.bin — aligned replay blob
+  (442 init + session burst + delay markers as 0xffff entries)
+- phone: /data/adb/post-fs-data.d/boottrace.sh — boot-time trace enabler
