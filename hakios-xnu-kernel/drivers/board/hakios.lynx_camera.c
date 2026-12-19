@@ -464,6 +464,35 @@ static const struct mclk_info mclk_main = { GPP9, 0x101c, 0x1820, 0x2044, 0x3010
 static const struct mclk_info mclk_front = { GPP5, 0x1014, 0x1818, 0x203c, 0x3008 };
 static const struct mclk_info mclk_uw = { GPP3, 0x1010, 0x1814, 0x2038, 0x3004 };
 
+/* Stock feeds the sensors exactly 26 MHz, and the only clkcmu parent that can
+ * produce it is the spare PLL: oscclk is 24.576 MHz and every shared-PLL path
+ * divides to some other rate. The debugfs clk rate (26 MHz, recalculated from
+ * registers with NOCACHE) proves it. The spare PLL is a frac-N pll0518x:
+ * mdiv/pdiv/sdiv live in CON3, kdiv in CON4, enable bit31 and output mux bit4
+ * in CON0. mdiv 101 + kdiv 36864/65536 = x101.5625 of 24.576 MHz = exactly
+ * 2496 MHz; sdiv 3 -> 312 MHz; the CIS divider /12 -> exactly 26 MHz. */
+static bool spare_pll_ready;
+static void
+spare_pll_26m(void)
+{
+	if (spare_pll_ready) {
+		return;
+	}
+	wr(cmu + 0x24c, (101u << 16) | (1u << 8) | 3u);         /* CON3: mdiv 101 pdiv 1 sdiv 3 */
+	wr(cmu + 0x250, 36864u);                                 /* CON4: kdiv = 0.5625 x 65536 */
+	wr(cmu + 0x240, (1u << 31) | (1u << 4));                 /* CON0: enable + PLL output mux */
+	for (int i = 0; i < 2000; i++) {
+		if (rd(cmu + 0x240) & (1u << 29)) {
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_USEC);
+	}
+	lynx_tlog("lynx_cam: pll_spare con0 0x%x con3 0x%x con4 0x%x lock %s\n",
+	    rd(cmu + 0x240), rd(cmu + 0x24c), rd(cmu + 0x250),
+	    (rd(cmu + 0x240) & (1u << 29)) ? "yes" : "NO");
+	spare_pll_ready = true;
+}
+
 static uint32_t mclk_variant;
 static uint32_t mclk_mux_sel;                         /* direct FIN: 24.576 MHz on this phone */
 static uint32_t mclk_div_sel;
@@ -493,8 +522,15 @@ mclk_on(const struct mclk_info *m)
 	if (!bootarg_cam_mclk_touch) {
 		return;
 	}
-	rmw(cmu + m->mux, 7u, mclk_mux_sel);
-	rmw(cmu + m->div, 0x1fu, mclk_div_sel);
+	if (bootarg_cam_mclk_touch && mclk_mux_sel == 0 && mclk_div_sel == 0) {
+		/* No override: reproduce stock's exact 26 MHz through the spare PLL. */
+		spare_pll_26m();
+		rmw(cmu + m->mux, 7u, 5u);
+		rmw(cmu + m->div, 0x1fu, 11u);
+	} else {
+		rmw(cmu + m->mux, 7u, mclk_mux_sel);
+		rmw(cmu + m->div, 0x1fu, mclk_div_sel);
+	}
 	rmw(cmu + m->gate, (1u << 28) | (3u << 20), gate);
 	if (bootarg_cam_mclk_pll) {
 		/* Drive CIS_CLK1 from PLL_SHARED0/3 with divider 5 instead of the
