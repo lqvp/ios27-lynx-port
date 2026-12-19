@@ -74,3 +74,18 @@ drivers/soc/google/cal-if/gs201/ has the full clock manual:
 - DBG_NFO read-only state registers exist at 0x5020/0x5820 region for the mux/div.
 Conclusion: the clock path is understood as far as the manual goes and matches
 what we do. The remaining failure is outside documented config space.
+
+## Final state of the analysis
+Every software-visible aspect is now verified bit-exact or understood:
+sensor i2c init (aligned blob of the genuine boot trace), link/phy/ebuf/wdma/
+sysreg config, phywrap clocks, rails/voltages/reset, clock chain per the cal-if
+manual (mux 0x101c/div 0x1820/gate 0x2044/qch 0x3010 — matches driver).
+The kernel mmio capture covers ALL hardware-visible kernel behavior, so the
+remaining difference is outside register space entirely:
+- fine-grained power-up timing/ordering (microsecond-scale sequencing)
+- clock quality/presence at the pad (unmeasurable without equipment)
+- PHY analog lane behavior
+
+The investigation tooling built along the way is solid: tracepoint-based i2c
+capture with full addresses/data, boot-time tracing, userspace lwis prober,
+kprobe mmio capture — all documented and on the phone/repo.
