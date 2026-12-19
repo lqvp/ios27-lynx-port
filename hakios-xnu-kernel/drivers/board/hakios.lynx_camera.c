@@ -470,6 +470,7 @@ static uint32_t bootarg_cam_mclk_touch = 1;
 static uint32_t bootarg_cam_streamfirst = 0;
 static uint32_t bootarg_cam_pattern = 0;
 static uint32_t bootarg_cam_waitms = 0;
+static uint32_t bootarg_cam_mclk_pll = 0;
 
 static void
 mclk_on(const struct mclk_info *m)
@@ -492,7 +493,17 @@ mclk_on(const struct mclk_info *m)
 	}
 	rmw(cmu + m->mux, 7u, mclk_mux_sel);
 	rmw(cmu + m->div, 0x1fu, mclk_div_sel);
-	rmw(cmu + m->gate, (1u << 28) | (3u << 20), gate);   /* manual gate, HWACG off, value on */
+	rmw(cmu + m->gate, (1u << 28) | (3u << 20), gate);
+	if (bootarg_cam_mclk_pll) {
+		/* Drive CIS_CLK1 from PLL_SHARED0/3 with divider 5 instead of the
+		 * oscclk parent: an entirely different physical clock path. ~26.6MHz. */
+		/* shared2 is in bypass like the rest: parent 3 yields ~13 MHz oscclk/2,
+		 * inside the sensor's 6-64 MHz window but on a different mux path. */
+		rmw(cmu + m->div, 0x1fu, 0);
+		rmw(cmu + m->mux, 7u, 3);
+		lynx_tlog("lynx_cam: mclk switched to PLL parent: mux %x div %x\n",
+		    rd(cmu + m->mux), rd(cmu + m->div));
+	}   /* manual gate, HWACG off, value on */
 	rmw(cmu + m->qch, 3u, qch);
 	rmw(pins + m->bank + 4, 1u, 0);
 	rmw(pins + m->bank + 8, 0xfu, 0);                 /* pull none */
@@ -827,7 +838,7 @@ sensor_power(const struct sensor_info *s, bool on)
 			}
 			delay_for_interval(s->rail_delays_ms[i], NSEC_PER_MSEC);
 		}
-		if (s->mclk == &mclk_front && mclk_mux_sel == 0 && mclk_div_sel == 0 && bootarg_cam_mclk_touch) {
+		if (s->mclk == &mclk_front && mclk_mux_sel == 0 && mclk_div_sel == 0 && bootarg_cam_mclk_touch && !bootarg_cam_mclk_pll) {
 			/* The direct oscclk path never reaches the pad on this phone (the pin
 			 * comparison proved the clock dead while SCL toggled). Sweep the parent/
 			 * divider space once per boot and keep the first combination that makes
@@ -1580,6 +1591,7 @@ cam_capture_front(void)
 	(void)PE_parse_boot_argn("cam_mclk_mux", &mclk_mux_sel, sizeof(mclk_mux_sel));
 	(void)PE_parse_boot_argn("cam_mclk_touch", &bootarg_cam_mclk_touch, sizeof(bootarg_cam_mclk_touch));
 	(void)PE_parse_boot_argn("cam_mclk_div", &mclk_div_sel, sizeof(mclk_div_sel));
+	(void)PE_parse_boot_argn("cam_mclk_pll", &bootarg_cam_mclk_pll, sizeof(bootarg_cam_mclk_pll));
 	if (!sensor_power(&sensors[1], true)) {
 		lynx_tlog("lynx_camcap: front sensor power-up failed\n");
 		return;
@@ -1661,6 +1673,12 @@ cam_capture_front(void)
 	if (bootarg_cam_pattern) {
 		(void)hsi2c_write16v8(SENSOR_ADDR, 0x0601, 1);      /* solid test pattern */
 	}
+	/* Stock's kprobe-captured stream-on protocol: grouped-parameter hold,
+	 * 0x3004=0, release, 0x0138=1, then stream. The OSCS table omits all of it. */
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 1);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x3004, 0);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 0);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0138, 1);
 	if (!hsi2c_write16v8(SENSOR_ADDR, 0x0100, 1)) {
 		lynx_tlog("lynx_camcap: streaming write failed\n");
 		cam_dvfs_restore(dvfs_old);
