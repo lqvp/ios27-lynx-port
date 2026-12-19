@@ -63,6 +63,7 @@ extern uint64_t loader_sound[3];
 #define S2M_GPIO_OUT_HIGH       0x60u             /* bit 5 output level, bit 6 output enable */
 #define CMU_PERIC0              0x10800000ull
 #define SYSREG_PERIC0           0x10821000ull
+#define HSI2C1_BASE             0x10900000ull
 #define HSI2C2_BASE             0x10910000ull
 
 #define HSI2C_CTL               0x00u
@@ -104,6 +105,7 @@ extern uint64_t loader_sound[3];
 #define HSI2C_TRANS_DONE        1u
 
 static vm_offset_t pins, cmu, cmu_peric0, sysreg_peric0, hsi2c2;
+static vm_offset_t hsi2c_base_sel;
 
 static inline uint32_t rd(vm_offset_t a) { return *(volatile uint32_t *)a; }
 static inline void wr(vm_offset_t a, uint32_t v) { *(volatile uint32_t *)a = v; __asm__ volatile ("dsb sy" ::: "memory"); }
@@ -545,14 +547,54 @@ struct sensor_info {
 	unsigned reset_pin;
 	uint8_t rails[5], rail_delays_ms[5], rail_count;
 	uint8_t final_delay_ms;
+	const char *fwname;
+	uint32_t link_id;
 };
 static const struct sensor_info sensors[] = {
-	{ "main", "IMX787", &bus_main, &mclk_main, 2, { 5, 4, 1, 3, 8 }, { 1, 0, 1, 1, 1 }, 5, 1 },
-	{ "front", "IMX712", &bus_front, &mclk_front, 2, { 2, 7, 0, 0, 0 }, { 1, 1, 0, 0, 0 }, 2, 1 },
-	{ "ultrawide", "IMX712-UW", &bus_uw, &mclk_uw, 3, { 2, 6, 0, 0, 0 }, { 1, 1, 0, 0, 0 }, 2, 10 },
+	{ "main", "IMX787", &bus_main, &mclk_main, 2, { 5, 4, 1, 3, 8 }, { 1, 0, 1, 1, 1 }, 5, 1, "lynx-imx787.bin", 0 },
+	{ "front", "IMX712", &bus_front, &mclk_front, 2, { 2, 7, 0, 0, 0 }, { 1, 1, 0, 0, 0 }, 2, 1, "lynx-imx712.bin", 4 },
+	{ "ultrawide", "IMX712-UW", &bus_uw, &mclk_uw, 3, { 2, 6, 0, 0, 0 }, { 1, 1, 0, 0, 0 }, 2, 10, "lynx-imx712.bin", 6 },
 };
 
 static uint32_t final_delay_override;
+static uint32_t bootarg_cam_sweep;
+static uint32_t bootarg_cam_sensor = 1;
+
+static bool hsi2c_write16v8(uint8_t addr, uint16_t reg, uint8_t val);
+static bool hsi2c_read16v8(uint8_t addr, uint16_t reg, uint8_t *val, unsigned len);
+
+/* Software-only MCLK hunt: the sensor's own frame counter 0x0005 increments only when
+ * its PLL locks and the pixel pipeline runs, so it is a frequency detector needing no
+ * scope. Sweep mux/div pairs, re-arm streaming each time, and watch it. */
+static void
+cam_mclk_sweep(const struct mclk_info *m)
+{
+	static const uint32_t muxes[6] = { 0, 1, 2, 3, 4, 5 };
+	static const uint32_t divs[7] = { 0, 4, 9, 14, 15, 19, 29 };
+
+	for (unsigned mi = 0; mi < 6; mi++) {
+		for (unsigned di = 0; di < 7; di++) {
+			uint8_t fc0 = 0, fc1 = 0, st = 0;
+
+			rmw(cmu + m->mux, 7u, muxes[mi]);
+			rmw(cmu + m->div, 0x1fu, divs[di]);
+			delay_for_interval(2, NSEC_PER_MSEC);
+			(void)hsi2c_write16v8(SENSOR_ADDR, 0x0100, 0);
+			delay_for_interval(4, NSEC_PER_MSEC);
+			(void)hsi2c_write16v8(SENSOR_ADDR, 0x0100, 1);
+			delay_for_interval(40, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &fc0, 1);
+			delay_for_interval(30, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &fc1, 1);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0100, &st, 1);
+			lynx_tlog("lynx_camcap: sweep mux%u div%u fc %02x->%02x stream %x\n",
+			    muxes[mi], divs[di], fc0, fc1, st);
+		}
+	}
+}
+
+static const struct sensor_info *cam_s;
+static uint32_t cam_link_id = 4;
 
 static unsigned
 mclk_quick_sample(const struct mclk_info *m)
@@ -600,11 +642,26 @@ static uint32_t hsi2c_fifo_not_full(uint32_t v, uint32_t unused) { (void)unused;
 static uint32_t hsi2c_rx_ready(uint32_t v, uint32_t unused) { (void)unused; return !(v & HSI2C_RX_FIFO_EMPTY); }
 static uint32_t hsi2c_done_pred(uint32_t isr, uint32_t fsr) { return (isr & HSI2C_INT_TRANSFER_DONE) && (fsr & HSI2C_TX_FIFO_EMPTY); }
 
+struct usi_conf {
+	uint32_t user_mux, ip_div, ipclk, pclk, rstnsync, qch, swconf_off;
+	uint32_t bank;
+};
+/* USI2 -> hsi2c@10910000 (front sensor), USI1 -> hsi2c@10900000 (main sensor). */
+static const struct usi_conf usi_front = {
+	.user_mux = 0x660, .ip_div = 0x1814, .ipclk = 0x2070, .pclk = 0x2074,
+	.rstnsync = 0x20cc, .qch = 0x3078, .swconf_off = 4, .bank = GPP4,
+};
+static const struct usi_conf usi_main = {
+	.user_mux = 0x650, .ip_div = 0x1810, .ipclk = 0x2068, .pclk = 0x206c,
+	.rstnsync = 0x20c8, .qch = 0x3074, .swconf_off = 0, .bank = GPP2,
+};
+static const struct usi_conf *usi_sel = &usi_front;
+
 static void
 hsi2c_front_clocks(void)
 {
 	/* PERIC0 NOC is 399.36/6 = 66.56 MHz and PERIC0 IP is 399.36 MHz in the stock clock
-	 * driver. USI2 divides IP by two for the hsi2c block's 199.68 MHz IP clock. */
+	 * driver. The USI divides IP by two for the hsi2c block's 199.68 MHz IP clock. */
 	rmw(cmu + 0x10ec, 3u, 1u);                       /* CLKCMU_PERIC0_NOC: PLL_SHARED2_DIV2 */
 	rmw(cmu + 0x18e8, 0xfu, 5u);                     /* /6 */
 	rmw(cmu + 0x210c, 3u << 20, 3u << 20);
@@ -614,12 +671,12 @@ hsi2c_front_clocks(void)
 
 	rmw(cmu_peric0 + 0x800, 0x30000000u, 0);          /* no CMU_PERIC0 automatic clock gating */
 	rmw(cmu_peric0 + 0x600, 1u << 4, 1u << 4);        /* NOC user mux: CLKCMU_PERIC0_NOC */
-	rmw(cmu_peric0 + 0x660, 1u << 4, 1u << 4);        /* USI2 user mux: CLKCMU_PERIC0_IP */
-	rmw(cmu_peric0 + 0x1814, 0xfu, 1u);               /* USI2 IP clock /2 = 199.68 MHz */
-	rmw(cmu_peric0 + 0x20cc, 3u << 20, 3u << 20);     /* reset-synchronizer clock */
-	rmw(cmu_peric0 + 0x2070, 3u << 20, 3u << 20);     /* USI2 IPCLK */
-	rmw(cmu_peric0 + 0x2074, 3u << 20, 3u << 20);     /* USI2 PCLK */
-	rmw(cmu_peric0 + 0x3078, 3u, 2u);                 /* USI2 QCH clock request */
+	rmw(cmu_peric0 + usi_sel->user_mux, 1u << 4, 1u << 4);   /* USI user mux: CLKCMU_PERIC0_IP */
+	rmw(cmu_peric0 + usi_sel->ip_div, 0xfu, 1u);              /* IP clock /2 = 199.68 MHz */
+	rmw(cmu_peric0 + usi_sel->rstnsync, 3u << 20, 3u << 20);  /* reset-synchronizer clock */
+	rmw(cmu_peric0 + usi_sel->ipclk, 3u << 20, 3u << 20);     /* USI IPCLK */
+	rmw(cmu_peric0 + usi_sel->pclk, 3u << 20, 3u << 20);      /* USI PCLK */
+	rmw(cmu_peric0 + usi_sel->qch, 3u, 2u);                   /* QCH clock request */
 	delay_for_interval(1, NSEC_PER_MSEC);
 }
 
@@ -633,14 +690,14 @@ hsi2c_front_init(void)
 	uint32_t start_bits = ((0xffffffffu >> start_hold) << start_hold) & 0xffu;
 
 	hsi2c_front_clocks();
-	rmw(sysreg_peric0 + 4, 7u, 4u);                   /* USI2 SW_CONF: I2C */
+	rmw(sysreg_peric0 + usi_sel->swconf_off, 7u, 4u);           /* USI SW_CONF: I2C */
 	wr(hsi2c2 + USI_CON, 0);                          /* release USI reset */
 	delay_for_interval(100, NSEC_PER_USEC);
 
 	/* Native pad ownership matches the stock working state: function 3, internal pull-ups. */
-	rmw(pins + GPP4 + 12, 0xffu, 0);
-	rmw(pins + GPP4 + 8, 0xffu, 0x33u);
-	rmw(pins + GPP4, 0xffu, 0x33u);
+	rmw(pins + usi_sel->bank + 12, 0xffu, 0);
+	rmw(pins + usi_sel->bank + 8, 0xffu, 0x33u);
+	rmw(pins + usi_sel->bank, 0xffu, 0x33u);
 
 	rmw(hsi2c2 + HSI2C_CTL, 0, HSI2C_SW_RST);
 	rmw(hsi2c2 + HSI2C_CTL, HSI2C_SW_RST, 0);
@@ -767,7 +824,7 @@ hsi2c_write16v8(uint8_t addr, uint16_t reg, uint8_t value)
 }
 
 static bool
-camera_map_hsi2c2(void)
+camera_map_hsi2c(vm_offset_t base)
 {
 	if (cmu_peric0 == 0) {
 		cmu_peric0 = ml_io_map(CMU_PERIC0, 0x8000);
@@ -775,14 +832,17 @@ camera_map_hsi2c2(void)
 	if (sysreg_peric0 == 0) {
 		sysreg_peric0 = ml_io_map(SYSREG_PERIC0, 0x1000);
 	}
-	if (hsi2c2 == 0) {
-		hsi2c2 = ml_io_map(HSI2C2_BASE, 0x1000);
-	}
+	hsi2c2 = ml_io_map(base, 0x1000);
 	if (!cmu_peric0 || !sysreg_peric0 || !hsi2c2) {
-		lynx_tlog("lynx_cam: could not map PERIC0 CMU/sysreg/hsi2c2\n");
+		lynx_tlog("lynx_cam: could not map PERIC0 CMU/sysreg/hsi2c\n");
 		return false;
 	}
 	return true;
+}
+static bool
+camera_map_hsi2c2(void)
+{
+	return camera_map_hsi2c(HSI2C2_BASE);
 }
 
 static void
@@ -828,6 +888,12 @@ sensor_power(const struct sensor_info *s, bool on)
 		return false;
 	}
 	if (on) {
+		/* Stock truth from the clk/regulator/gpio trace: MCLK is prepared, enabled and
+		 * rate-set BEFORE every rail, so by the time reset releases the clock has been
+		 * stable for milliseconds. Sony sensors need XCLK present before XCLR releases;
+		 * feeding it only afterwards leaves the sensor clocked wrong forever. */
+		mclk_on(s->mclk);
+		delay_for_interval(1, NSEC_PER_MSEC);
 		if (!camio_rail(true)) {
 			return false;
 		}
@@ -866,11 +932,8 @@ sensor_power(const struct sensor_info *s, bool on)
 				}
 			}
 		}
-		/* Stock DT power order is rails, reset release, then MCLK. */
+		/* Clock has been running since before the rails; release reset now. */
 		reset_line(s->bus, s->reset_pin, true);
-		delay_for_interval(1, NSEC_PER_MSEC);
-		mclk_on(s->mclk);
-		mclk_sample(s);
 		delay_for_interval(1, NSEC_PER_MSEC);
 		lynx_tlog("lynx_cam: %s reset pin dat 0x%x con 0x%x\n", s->name, rd(pins + s->bus->bank + 4), rd(pins + s->bus->bank));
 		delay_for_interval(final_delay_override ? final_delay_override : s->final_delay_ms, NSEC_PER_MSEC);
@@ -939,6 +1002,7 @@ sensor_probe(const struct sensor_info *s)
 #define PMU_PHY_CTRL_DCPHY      0x3ebcu
 #define CMU_CSIS                0x1a400000ull
 #define CSIS_SYSREG             0x1a420000ull
+#define CSIS_LINK0              0x1a440000ull
 #define CSIS_LINK4              0x1a480000ull
 #define CSIS_EBUF               0x1a4c0000ull
 #define CSIS_DMA                0x1a4d0000ull
@@ -1081,6 +1145,7 @@ cam_write_table(const uint8_t *table, uint32_t count)
 		if (table[4 * i + 3]) {
 			delay_for_interval(table[4 * i + 3], NSEC_PER_MSEC);
 		}
+		delay_for_interval(150, NSEC_PER_USEC);    /* match stock's ~150us inter-write spacing */
 	}
 	return true;
 }
@@ -1090,10 +1155,10 @@ cam_write_table(const uint8_t *table, uint32_t count)
  * streaming write; this diagnostic writes 0x0100=1 itself after the receiver is ready.
  */
 static bool
-cam_load_imx712(uint32_t *link_freq)
+cam_load_imx712(uint32_t *link_freq, const char *fwname)
 {
 	uint64_t size = 0;
-	const uint8_t *fw = hakios_image_file("fw", "lynx-imx712.bin", &size, NULL);
+	const uint8_t *fw = hakios_image_file("fw", fwname, &size, NULL);
 	uint32_t modes, init_off, init_count, mode_off, mode_count;
 
 	if (!fw || size < 56 || le32p(fw) != 0x5343534f || le16p(fw + 4) != 1) {
@@ -1103,7 +1168,7 @@ cam_load_imx712(uint32_t *link_freq)
 	modes = le16p(fw + 6);
 	init_off = le32p(fw + 20);
 	init_count = le32p(fw + 24);
-	if (!modes || le16p(fw + 8) != 0x712 || init_off + init_count * 4 > size) {
+	if (!modes || (le16p(fw + 8) != 0x712 && le16p(fw + 8) != 0x787) || init_off + init_count * 4 > size) {
 		lynx_tlog("lynx_camcap: fw/lynx-imx712.bin has an unexpected header\n");
 		return false;
 	}
@@ -1113,11 +1178,7 @@ cam_load_imx712(uint32_t *link_freq)
 		lynx_tlog("lynx_camcap: fw/lynx-imx712.bin has a truncated mode table\n");
 		return false;
 	}
-	if (le16p(fw + 28) != FRAME_W || le16p(fw + 30) != FRAME_H) {
-		lynx_tlog("lynx_camcap: fw mode is %ux%u, not the expected %ux%u\n",
-		    le16p(fw + 28), le16p(fw + 30), FRAME_W, FRAME_H);
-		return false;
-	}
+	lynx_tlog("lynx_camcap: fw mode %ux%u\n", le16p(fw + 28), le16p(fw + 30));
 	*link_freq = le32p(fw + 28 + 12);
 	lynx_tlog("lynx_camcap: programming IMX712: %u init writes, %u mode writes, link frequency %u Hz\n",
 	    init_count, mode_count, *link_freq);
@@ -1421,7 +1482,7 @@ cam_link_start(vm_offset_t link)
 }
 
 static void
-cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64_t phys)
+cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64_t phys, uint32_t link_id)
 {
 	vm_offset_t wdma = dma + CSIS_WDMA_CTX0;
 	vm_offset_t ch = wdma + CSIS_WDMA_CH0;
@@ -1436,9 +1497,9 @@ cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64
 	wr(sysreg + 0x40c, 7);
 	wr(sysreg + 0x410, 7);
 	wr(sysreg + 0x408, 0);
-	wr(sysreg + 0x430, 4);                                       /* EBUF/WDMA slot 0 from link 4 */
+	wr(sysreg + 0x430, link_id);                               /* EBUF/WDMA slot 0 from the link */
 	wr(sysreg + 0x408, 0);
-	rmw(sysreg + 0x488, 0, 0x10);                                /* stock: link select bit 4 */
+	rmw(sysreg + 0x488, 0, 1u << link_id);                     /* stock: link select bit */
 	wr(ebuf + 0x00, 2);
 	wr(ebuf + 0x04, 2);
 	wr(ebuf + 0xd4, 0xff);
@@ -1464,7 +1525,7 @@ cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64
 	for (unsigned int n = 1; n <= 32; n++) {
 		wr(ch + 0x010 + 4 * (n - 1), 0xdeadbeef);                /* stock poisons the slots first */
 	}
-	rmw(sysreg + 0x500, 0, 0x10);                                /* stock: phy reset release bit 4 */
+	rmw(sysreg + 0x500, 0, 1u << link_id);                     /* stock: phy reset release bit */
 	wr(ch + 0x0a8, 0x1200);                                      /* stock's stride */
 	wr(ch + 0x010, (uint32_t)phys);
 	wr(wdma + 0x4c4, 0x40);
@@ -1539,7 +1600,7 @@ cam_capture_front(void)
 	vm_offset_t pmu = ml_io_map(PMU_BASE, 0x10000);
 	vm_offset_t cmu_csis = ml_io_map(CMU_CSIS, 0x8000);
 	vm_offset_t sysreg = ml_io_map(CSIS_SYSREG, 0x1000);
-	vm_offset_t link = ml_io_map(CSIS_LINK4, 0x1000);
+	vm_offset_t link = ml_io_map(CSIS_LINK0 + cam_link_id * 0x10000u, 0x1000);
 	vm_offset_t ebuf = ml_io_map(CSIS_EBUF, 0x1000);
 	vm_offset_t dma = ml_io_map(CSIS_DMA, 0x10000);
 	vm_offset_t phy = ml_io_map(CSIS_PHY, 0x10000);
@@ -1609,12 +1670,17 @@ cam_capture_front(void)
 	(void)PE_parse_boot_argn("cam_mclk_touch", &bootarg_cam_mclk_touch, sizeof(bootarg_cam_mclk_touch));
 	(void)PE_parse_boot_argn("cam_mclk_div", &mclk_div_sel, sizeof(mclk_div_sel));
 	(void)PE_parse_boot_argn("cam_mclk_pll", &bootarg_cam_mclk_pll, sizeof(bootarg_cam_mclk_pll));
-	if (!sensor_power(&sensors[1], true)) {
-		lynx_tlog("lynx_camcap: front sensor power-up failed\n");
+	(void)PE_parse_boot_argn("cam_sensor", &bootarg_cam_sensor, sizeof(bootarg_cam_sensor));
+	(void)PE_parse_boot_argn("cam_sweep", &bootarg_cam_sweep, sizeof(bootarg_cam_sweep));
+	cam_s = &sensors[bootarg_cam_sensor == 0 ? 0 : 1];
+	cam_link_id = cam_s->link_id;
+	usi_sel = (cam_s == &sensors[0]) ? &usi_main : &usi_front;
+	if (!sensor_power(cam_s, true)) {
+		lynx_tlog("lynx_camcap: %s sensor power-up failed\n", cam_s->name);
 		return;
 	}
-	if (!camera_map_hsi2c2()) {
-		(void)sensor_power(&sensors[1], false);
+	if (!camera_map_hsi2c(cam_s == &sensors[0] ? HSI2C1_BASE : HSI2C2_BASE)) {
+		(void)sensor_power(cam_s, false);
 		return;
 	}
 	hsi2c_front_init();
@@ -1625,9 +1691,10 @@ cam_capture_front(void)
 		id0 = ids[0];
 		id1 = ids[1];
 
-		lynx_tlog("lynx_camcap: front sensor model ID %s0x%02x%02x\n", idok ? "" : "unread: ", id0, id1);
-		if (!idok || id0 != 0x07 || id1 != 0x12) {
-			(void)sensor_power(&sensors[1], false);
+		uint8_t want1 = (cam_s == &sensors[0]) ? 0x87 : 0x12;
+		lynx_tlog("lynx_camcap: %s sensor model ID %s0x%02x%02x\n", cam_s->name, idok ? "" : "unread: ", id0, id1);
+		if (!idok || id0 != 0x07 || id1 != want1) {
+			(void)sensor_power(cam_s, false);
 			return;
 		}
 	}
@@ -1637,8 +1704,8 @@ cam_capture_front(void)
 			lynx_tlog("lynx_camcap: early stream write failed\n");
 		}
 	}
-	if (!cam_load_imx712(&linkfreq)) {
-		(void)sensor_power(&sensors[1], false);
+	if (!cam_load_imx712(&linkfreq, cam_s->fwname)) {
+		(void)sensor_power(cam_s, false);
 		return;
 	}
 	{
@@ -1663,10 +1730,10 @@ cam_capture_front(void)
 	}
 	cam_dvfs_vote400(dvfs_old, dvfs_err);
 	/* Upstream routes and arms the WDMA before powering the PHY/link. */
-	cam_route_and_wdma(sysreg, ebuf, dma, phys);
-	if (!cam_phy_on(phy, sysreg, pmu, 4, linkfreq * 2)) {
+	cam_route_and_wdma(sysreg, ebuf, dma, phys, cam_link_id);
+	if (!cam_phy_on(phy, sysreg, pmu, cam_link_id, linkfreq * 2)) {
 		cam_dvfs_restore(dvfs_old);
-		(void)sensor_power(&sensors[1], false);
+		(void)sensor_power(cam_s, false);
 		return;
 	}
 	cam_link_start(link);
@@ -1700,7 +1767,7 @@ cam_capture_front(void)
 	if (!hsi2c_write16v8(SENSOR_ADDR, 0x0100, 1)) {
 		lynx_tlog("lynx_camcap: streaming write failed\n");
 		cam_dvfs_restore(dvfs_old);
-		(void)sensor_power(&sensors[1], false);
+		(void)sensor_power(cam_s, false);
 		return;
 	}
 	{
@@ -1708,7 +1775,10 @@ cam_capture_front(void)
 		bool stream_ok = hsi2c_read16v8(SENSOR_ADDR, 0x0100, &stream, 1);
 		vm_offset_t gpio_alive = ml_io_map(0x180d0000ull, 0x1000);
 
-		lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
+		if (bootarg_cam_sweep) {
+		cam_mclk_sweep(cam_s->mclk);
+	}
+	lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
 		    stream_ok ? "" : "unread ", stream, gpio_alive ? ((rd(gpio_alive + 0x24) >> 6) & 1) : 9,
 		    rd(cmu + mclk_front.mux), rd(cmu + mclk_front.div));
 		/* Dump registers where stock reads non-zero but the OSCS table never
@@ -1869,7 +1939,7 @@ cam_capture_front(void)
 	loader_sound[1] = FRAME_SIZE;
 	loader_sound[2] = frame;
 	cam_dvfs_restore(dvfs_old);
-	(void)sensor_power(&sensors[1], false);
+	(void)sensor_power(cam_s, false);
 	lynx_tlog("lynx_camcap: front sensor powered down; capture diagnostic complete\n");
 }
 
