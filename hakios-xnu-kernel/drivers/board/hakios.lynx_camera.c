@@ -522,15 +522,12 @@ mclk_on(const struct mclk_info *m)
 	if (!bootarg_cam_mclk_touch) {
 		return;
 	}
-	if (bootarg_cam_mclk_touch && mclk_mux_sel == 0 && mclk_div_sel == 0) {
-		/* No override: reproduce stock's exact 26 MHz through the spare PLL. */
-		spare_pll_26m();
-		rmw(cmu + m->mux, 7u, 5u);
-		rmw(cmu + m->div, 0x1fu, 11u);
-	} else {
-		rmw(cmu + m->mux, 7u, mclk_mux_sel);
-		rmw(cmu + m->div, 0x1fu, mclk_div_sel);
-	}
+	/* The spare-PLL path is dead on this boot chain (the enable never sticks,
+	 * same as the shared PLLs), and selecting it kills the sensor clock mid-init.
+	 * oscclk/1 at 24.576 MHz it is; the frequency-precision theory was already
+	 * disproven by the shared2 26.6 MHz test. */
+	rmw(cmu + m->mux, 7u, mclk_mux_sel);
+	rmw(cmu + m->div, 0x1fu, mclk_div_sel);
 	rmw(cmu + m->gate, (1u << 28) | (3u << 20), gate);
 	if (bootarg_cam_mclk_pll) {
 		/* Drive CIS_CLK1 from PLL_SHARED0/3 with divider 5 instead of the
@@ -850,6 +847,26 @@ hsi2c_read16v8(uint8_t addr, uint16_t reg, uint8_t *data, unsigned count)
 		return false;
 	}
 	return hsi2c_xfer(addr, NULL, 0, data, count, true);
+}
+
+/* After a NACK the engine's state machine wedges and every later transfer
+ * fails with it; a reset plus the mode registers brings it back. */
+static void
+hsi2c_recover(void)
+{
+	uint32_t fs_div = 199680000u / (385000u * 16u);
+	uint32_t fscl_h = ((9u * 199u) / ((fs_div + 1u) * 10u));
+	uint32_t fscl_h_bits = ((0xffffffffu >> fscl_h) << fscl_h) & 0xffu;
+	uint32_t start_hold = fscl_h ? fscl_h - 1u : 0;
+	uint32_t start_bits = ((0xffffffffu >> start_hold) << start_hold) & 0xffu;
+
+	rmw(hsi2c2 + HSI2C_CTL, 0, HSI2C_SW_RST);
+	rmw(hsi2c2 + HSI2C_CTL, HSI2C_SW_RST, 0);
+	wr(hsi2c2 + HSI2C_TIMING_FS1, start_bits << 16);
+	wr(hsi2c2 + HSI2C_TIMING_FS2, fscl_h_bits);
+	wr(hsi2c2 + HSI2C_TIMING_FS3, fs_div << 16);
+	wr(hsi2c2 + HSI2C_CTL, HSI2C_MASTER);
+	rmw(hsi2c2 + HSI2C_CONF, 0, HSI2C_AUTO_MODE);
 }
 
 static bool
@@ -1212,9 +1229,11 @@ cam_replay_stock(void)
 		if (reg == 0x0100) {
 			break;
 		}
+		/* The capture includes writes the sensor NACKs (the HAL's read-only
+		 * status pings come back as writes in the kprobe): keep going. */
 		if (!hsi2c_write16v8(SENSOR_ADDR, reg, val)) {
-			lynx_tlog("lynx_camcap: stock replay failed at 0x%x\n", reg);
-			return false;
+			lynx_tlog("lynx_camcap: stock replay nack at 0x%x (ignored)\n", reg);
+			hsi2c_recover();
 		}
 		done++;
 	}
@@ -1994,7 +2013,7 @@ cam_capture_front(void)
 			}
 		}
 	}
-	{
+	if (cam_s != &sensors[0]) {
 		/* Decisive clock-path experiment: bit-bang a ~20 MHz clock onto the MCLK pad
 		 * as a plain GPIO output while the sensor is already streaming. If the link
 		 * frame counter moves afterwards, the sensor is fine and only the clock
