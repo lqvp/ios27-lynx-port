@@ -1306,6 +1306,45 @@ cam_phy_block(const struct cam_phy_settings *set, const uint8_t *row, unsigned i
 	}
 }
 
+/* The retail kernel's phy program for slave 0, transcribed from the kprobe
+ * capture of lwis_ioreg_register_io during a cold camera open: our extracted
+ * dcphy.bin table was both incomplete (missing +0x20/+0x64/+0x68) and wrong
+ * (+0x0c, +0x1c, +0x34, bias +0x10). The lane blocks live at phy + 0x1c00
+ * (clock), 0x1d00/0x1e00 (data), the bias block at phy + 0x1000. */
+static void
+cam_phy_lane_stock(vm_offset_t lane)
+{
+	wr(lane + 0x00, 1);
+	wr(lane + 0x04, 0x1450);
+	wr(lane + 0x08, 0x9);
+	wr(lane + 0x0c, 0x82b8);
+	wr(lane + 0x10, 0x1);
+	wr(lane + 0x14, 0x8600);
+	wr(lane + 0x18, 0x4000);
+	wr(lane + 0x1c, 0x200);
+	wr(lane + 0x20, 0x638);
+	wr(lane + 0x24, 0x40);
+	wr(lane + 0x30, 0x9);
+	wr(lane + 0x30, 0x0);
+	wr(lane + 0x34, 0x32);
+	wr(lane + 0x64, 0x1503);
+	wr(lane + 0x68, 0x32);
+}
+
+static void
+cam_phy_slave0_stock(vm_offset_t phy)
+{
+	wr(phy + 0x1000, 0x10);
+	wr(phy + 0x1004, 0x110);
+	wr(phy + 0x1008, 0x3223);
+	wr(phy + 0x100c, 0x0);
+	wr(phy + 0x1010, 0x40);
+	cam_phy_lane_stock(phy + 0x1c00);
+	cam_phy_lane_stock(phy + 0x1d00);
+	cam_phy_lane_stock(phy + 0x1e00);
+	lynx_tlog("lynx_camcap: slave0 phy stock program done\n");
+}
+
 static bool
 cam_phy_on(vm_offset_t phy, vm_offset_t sysreg, vm_offset_t pmu, unsigned int lanes, uint32_t lane_rate_hz)
 {
@@ -1365,6 +1404,10 @@ cam_phy_on(vm_offset_t phy, vm_offset_t sysreg, vm_offset_t pmu, unsigned int la
 		lynx_tlog("lynx_camcap: PHY data lane%u block done\n", i);
 	}
 	delay_for_interval(200, NSEC_PER_USEC);
+	if (cam_s == &sensors[0]) {
+		cam_phy_slave0_stock(phy);
+		delay_for_interval(200, NSEC_PER_USEC);
+	}
 	lynx_tlog("lynx_camcap: PHY on: isolation 0x%x reset 0x%x lane0 TIME_CON0 0x%x\n",
 	    rd(pmu + PMU_PHY_CTRL_DCPHY), rd(sysreg + 0x500), rd(linkbase + 0x100 + 0x30));
 	return true;
@@ -1519,6 +1562,60 @@ cam_link_start(vm_offset_t link)
 	wr(link + 0x04, 1 | ((4 - 1) << 8) | (3u << 10) | (2u << 13));
 	lynx_tlog("lynx_camcap: link4 on: version 0x%x cmn 0x%x phy_cmn 0x%x cfg0 0x%x\n",
 	    rd(link), rd(link + 4), rd(link + 0x704), rd(link + 0x40));
+
+	/* The link window extends past 0x3000 into the CSI protocol engine's glue
+	 * registers, which stock programs per mode and we never touched: the
+	 * capture of the retail kernel's cold camera open (kprobe on
+	 * lwis_ioreg_register_io) shows this exact block. Without it the link
+	 * never decodes a packet no matter how perfect everything else is.
+	 * The resolution fields carry the mode's dimensions. */
+	static const struct { uint16_t off; uint32_t val; } glue[] = {
+		{ 0x3288, 0x0 }, { 0x3214, 0x0 }, { 0x3300, 0x0 }, { 0x3308, 0xc0 },
+		{ 0x3304, 0x1 }, { 0x330c, 0x100 }, { 0x3324, 0x101 }, { 0x3328, 0x10 },
+		{ 0x332c, 0x1 }, { 0x3330, 0x384201 }, { 0x3334, 0x40012c },
+		{ 0x3338, 0x2003212c }, { 0x333c, 0x21c201 }, { 0x3340, 0x4000c8 },
+		{ 0x3344, 0x2001912c }, { 0x3348, 0x4ec201 }, { 0x334c, 0x4000c8 },
+		{ 0x3350, 0x2001912c }, { 0x3310, 0x4007c09 }, { 0x3314, 0x70f880 },
+		{ 0x3318, 0x8010029 }, { 0x331c, 0x2901c3d }, { 0x3320, 0x3e20040 },
+		{ 0x3354, 0x1924b086 }, { 0x3358, 0x5718c81 }, { 0x335c, 0x6013851 },
+		{ 0x3378, 0xcc25882 }, { 0x337c, 0x5d1a486 }, { 0x3380, 0x6a15458 },
+		{ 0x339c, 0xcc25881 }, { 0x33a0, 0x5e1a887 }, { 0x33a4, 0x6b15c59 },
+		{ 0x33c0, 0x26699a66 }, { 0x33c4, 0x10040100 }, { 0x33c8, 0x10040100 },
+		{ 0x33cc, 0x10040100 }, { 0x33d0, 0x10040100 }, { 0x33d4, 0x10040100 },
+		{ 0x33d8, 0x10040100 }, { 0x33dc, 0x10040100 }, { 0x33e0, 0x10040100 },
+		{ 0x33e4, 0x10040100 }, { 0x33e8, 0x2ad5e500 }, { 0x33ec, 0x226ffff8 },
+		{ 0x33f0, 0x0 }, { 0x33f4, 0x2c85f500 }, { 0x33f8, 0x3fffffff },
+		{ 0x3400, 0xe9 }, { 0x3404, 0x2cc5f500 }, { 0x3408, 0x3fffffff },
+		{ 0x340c, 0x2a9 },
+	};
+	for (unsigned int i = 0; i < sizeof(glue) / sizeof(glue[0]); i++) {
+		wr(link + glue[i].off, glue[i].val);
+	}
+	wr(link + 0x3200, 0x14);
+	wr(link + 0x3268, 0x1ec00);
+	wr(link + 0x326c, 0x5d00);
+	wr(link + 0x3270, 0x1780);
+	wr(link + 0x3274, 0x600);
+	wr(link + 0x3278, 0x180);
+	wr(link + 0x328c, 0x460);
+	wr(link + 0x327c, 0xf600);
+	wr(link + 0x3290, 0x400001);
+	wr(link + 0x3218, 0x111);
+	wr(link + 0x321c, 0x5);
+	wr(link + 0x3230, 0x19a019a);
+	wr(link + 0x3234, 0x2000200);
+	wr(link + 0x3238, 0x2000200);
+	wr(link + 0x323c, 0x20202640);
+	wr(link + 0x3240, 0x4010);
+	wr(link + 0x3244, 0x0);
+	wr(link + 0x3248, 0x600400);
+	wr(link + 0x324c, 0x1000006);
+	wr(link + 0x3254, 0x3);
+	wr(link + 0x3250, 0x0);
+	wr(link + 0x3204, FRAME_W);
+	wr(link + 0x3208, FRAME_H);
+	wr(link + 0x3420, 0x8b0000 | FRAME_W);
+	wr(link + 0x341c, 0x2008421);
 }
 
 static void
