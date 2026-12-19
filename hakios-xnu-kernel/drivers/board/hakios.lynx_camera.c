@@ -1229,6 +1229,10 @@ cam_replay_stock(void)
 		if (reg == 0x0100) {
 			break;
 		}
+		if (reg == 0xffff) {
+			delay_for_interval(val ? val : 1, NSEC_PER_MSEC);
+			continue;
+		}
 		/* The capture includes writes the sensor NACKs (the HAL's read-only
 		 * status pings come back as writes in the kprobe): keep going. */
 		if (!hsi2c_write16v8(SENSOR_ADDR, reg, val)) {
