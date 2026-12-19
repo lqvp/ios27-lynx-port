@@ -1600,13 +1600,28 @@ cam_link_start(vm_offset_t link)
 	rmw(link + 0x690, 0, 1u << 23);
 	wr(link + 0x14, ~0u);
 	wr(link + 0x1c, ~0u);
-	for (unsigned int ch = 0; ch < 4; ch++) {
-		uint32_t dt = ch == 0 ? 0x2b : 0x3f;                    /* RAW10 / unused */
-		uint32_t vc = ch == 0 ? 0 : 15;
-		wr(link + 0x40 + ch * 0x10, ((dt & 0x3f) << 2) | (2u << 12) | ((vc & 0xf) << 16));
-		wr(link + 0x44 + ch * 0x10, ch == 0 ? ((FRAME_H << 16) | FRAME_W) : 0);
+	if (cam_s == &sensors[0]) {
+		/* The sensor now runs the captured retail mode; the link channel setup
+		 * comes from the same capture: three real channels, RAW10 interleaved. */
+		wr(link + 0x40, 0x20ac);
+		wr(link + 0x44, (1304u << 16) | 2312u);
+		wr(link + 0x50, 0x120ac);
+		wr(link + 0x54, (1304u << 16) | 2312u);
+		wr(link + 0x60, 0x2048);
+		wr(link + 0x64, 2312u);
+		wr(link + 0x70, 0x320fc);
+		wr(link + 0x74, 0);
+	} else {
+		for (unsigned int ch = 0; ch < 4; ch++) {
+			uint32_t dt = ch == 0 ? 0x2b : 0x3f;                    /* RAW10 / unused */
+			uint32_t vc = ch == 0 ? 0 : 15;
+			wr(link + 0x40 + ch * 0x10, ((dt & 0x3f) << 2) | (2u << 12) | ((vc & 0xf) << 16));
+			wr(link + 0x44 + ch * 0x10, ch == 0 ? ((FRAME_H << 16) | FRAME_W) : 0);
+		}
 	}
-	wr(link + 0x70, 0x320fc);                                    /* stock writes CH3 = VC3/unused explicitly */
+	if (cam_s != &sensors[0]) {
+		wr(link + 0x70, 0x320fc);                                    /* stock writes CH3 = VC3/unused explicitly */
+	}
 	wr(link + 0x600, 0x7fff7fff);                                /* stock's LRTE value */
 	wr(link + 0x0c, 0xf);
 	wr(link + 0x704, 0x1f);
@@ -1614,7 +1629,7 @@ cam_link_start(vm_offset_t link)
 	wr(link + 0x18, 0x7f);
 	wr(link + 0x20, 0);                                          /* stock runtime INT_MSK_FS = 0 */
 	wr(link + 0x28, 0);                                          /* stock runtime INT_MSK_FE = 0 */
-	wr(link + 0x04, 1 | ((4 - 1) << 8) | (3u << 10) | (2u << 13));
+	wr(link + 0x04, cam_s == &sensors[0] ? 0x204e01 : (1 | ((4 - 1) << 8) | (3u << 10) | (2u << 13)));
 	lynx_tlog("lynx_camcap: link4 on: version 0x%x cmn 0x%x phy_cmn 0x%x cfg0 0x%x\n",
 	    rd(link), rd(link + 4), rd(link + 0x704), rd(link + 0x40));
 
@@ -1980,6 +1995,38 @@ cam_capture_front(void)
 
 		if (bootarg_cam_sweep) {
 		cam_mclk_sweep(cam_s->mclk);
+	}
+	{
+		uint8_t fa = 0, fb = 0, fc = 0;
+		(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &fa, 1);
+		delay_for_interval(150, NSEC_PER_MSEC);
+		(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &fb, 1);
+		delay_for_interval(150, NSEC_PER_MSEC);
+		(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &fc, 1);
+		lynx_tlog("lynx_camcap: SENSOR FRAME COUNTER %02x -> %02x -> %02x (moving means the sensor emits)\n", fa, fb, fc);
+	}
+	{
+		/* Clock-path matrix: stock enables GATE_DFTMUX_CMU_CIS_CLKn after the
+		 * rate set, a clock we otherwise never touch. Its hw register is the
+		 * DMYQCH at 0x3008-ish and the debug mux/div pair sits at 0x5014/0x5818.
+		 * Try the plausible values one at a time and read the sensor's frame
+		 * counter after each: a moving counter convicts the clock path. */
+		static const struct { uint32_t qch, dbgmux, dbgdiv; } trial[] = {
+			{ 2, 2, 2 }, { 1, 2, 2 }, { 3, 2, 2 }, { 0, 2, 2 },
+			{ 2, 0, 2 }, { 2, 0, 0 }, { 1, 0, 0 }, { 3, 0, 0 },
+		};
+		for (unsigned t = 0; t < sizeof(trial) / sizeof(trial[0]); t++) {
+			uint8_t x0 = 0, x1 = 0;
+			wr(cmu + cam_s->mclk->qch, trial[t].qch);
+			wr(cmu + cam_s->mclk->mux + 0x4000, trial[t].dbgmux);
+			wr(cmu + cam_s->mclk->div + 0x4000, trial[t].dbgdiv);
+			delay_for_interval(20, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x0, 1);
+			delay_for_interval(150, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x1, 1);
+			lynx_tlog("lynx_camcap: CLKTRIAL qch %x dbgmux %x dbgdiv %x -> fc %02x/%02x%s\n",
+			    trial[t].qch, trial[t].dbgmux, trial[t].dbgdiv, x0, x1, x0 != x1 ? " MOVED" : "");
+		}
 	}
 	lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
 		    stream_ok ? "" : "unread ", stream, gpio_alive ? ((rd(gpio_alive + 0x24) >> 6) & 1) : 9,
