@@ -587,7 +587,7 @@ struct sensor_info {
 	uint32_t link_id;
 };
 static const struct sensor_info sensors[] = {
-	{ "main", "IMX787", &bus_main, &mclk_main, 2, { 5, 4, 1, 3, 8 }, { 1, 0, 1, 1, 1 }, 5, 1, "lynx-imx787.bin", 0 },
+	{ "main", "IMX787", &bus_main, &mclk_main, 2, { 5, 4, 1, 3, 8 }, { 1, 0, 1, 1, 1 }, 5, 1, "lynx-imx787.bin", 1 },
 	{ "front", "IMX712", &bus_front, &mclk_front, 2, { 2, 7, 0, 0, 0 }, { 1, 1, 0, 0, 0 }, 2, 1, "lynx-imx712.bin", 4 },
 	{ "ultrawide", "IMX712-UW", &bus_uw, &mclk_uw, 3, { 2, 6, 0, 0, 0 }, { 1, 1, 0, 0, 0 }, 2, 10, "lynx-imx712.bin", 6 },
 };
@@ -1186,6 +1186,42 @@ cam_write_table(const uint8_t *table, uint32_t count)
 	return true;
 }
 
+/* The captured retail sequence: every single write the stock kernel makes to
+ * the main sensor before stream-on, in order, recovered by a kprobe on the
+ * lwis i2c_write. The extracted OSCS table is missing 377 registers including
+ * the sensor PLL programming (0x0303/0x0306/0x0307 read zero in it), which is
+ * why the sensor never emitted a packet no matter how exact the receiver was.
+ * Entries are big-endian 16-bit register plus one value byte; the stream-on
+ * write itself is excluded and done by the caller. */
+static bool
+cam_replay_stock(void)
+{
+	uint64_t size = 0;
+	const uint8_t *fw = hakios_image_file("fw", "lynx-imx787-stock.bin", &size, NULL);
+
+	if (!fw || size < 12 || le32p(fw) != 0x494d5838) {
+		return false;
+	}
+	uint32_t count = le16p(fw + 4);
+	const uint8_t *pos = fw + 8;
+	uint32_t done = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		uint16_t reg = (pos[0] << 8) | pos[1];
+		uint8_t val = pos[2];
+		pos += 3;
+		if (reg == 0x0100) {
+			break;
+		}
+		if (!hsi2c_write16v8(SENSOR_ADDR, reg, val)) {
+			lynx_tlog("lynx_camcap: stock replay failed at 0x%x\n", reg);
+			return false;
+		}
+		done++;
+	}
+	lynx_tlog("lynx_camcap: stock sequence replayed: %u writes\n", done);
+	return done != 0;
+}
+
 /* The Omarchy OSCS v1 sensor file. Register entries are four bytes: little-endian
  * 16-bit address, 8-bit value and an unused delay byte. The extractor removes the
  * streaming write; this diagnostic writes 0x0100=1 itself after the receiver is ready.
@@ -1631,16 +1667,25 @@ cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64
 	 * is bit 4 (not bit 28), and the WDMA register group is at dma + 0x1000
 	 * with channels 0x100 apart. Format 0x1e, resolution width-only and stride
 	 * 0x1200 are stock's SBWC values; nonzero memory still proves reception. */
-	wr(sysreg + 0x40c, 7);
+	/* Stock's cold-open capture: the SC muxes probe at 7 (parked) and the one
+	 * that selects the streaming link carries the link id itself -- link 0
+	 * streamed with SC_CON1 = 0. */
+	wr(sysreg + 0x40c, link_id);
 	wr(sysreg + 0x410, 7);
 	wr(sysreg + 0x408, 0);
-	wr(sysreg + 0x430, link_id);                               /* EBUF/WDMA slot 0 from the link */
+	wr(sysreg + 0x414, 0);
+	wr(sysreg + 0x430, 1);
 	wr(sysreg + 0x408, 0);
-	rmw(sysreg + 0x488, 0, 1u << link_id);                     /* stock: link select bit */
+	rmw(sysreg + 0x488, 0, 1u << (8 + link_id));                 /* stock: 0x200 for the main on link 1 */
+	/* Stock's cold-open ebuf program for the streaming link. */
 	wr(ebuf + 0x00, 2);
 	wr(ebuf + 0x04, 2);
-	wr(ebuf + 0xd4, 0xff);
+	wr(ebuf + 0x24, (FRAME_H << 16) | 0x242);
+	wr(ebuf + 0x28, (FRAME_H << 16) | 0x242);
+	wr(ebuf + 0x18, 0x2c);
 	wr(ebuf + 0x14, 1);
+	wr(ebuf + 0x1c, 0x42);
+	wr(ebuf + 0x20, 0);
 
 	wr(dma + 0x14, 1);
 	wr(dma + 0x08, 1);
@@ -1663,7 +1708,7 @@ cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64
 		wr(ch + 0x010 + 4 * (n - 1), 0xdeadbeef);                /* stock poisons the slots first */
 	}
 	rmw(sysreg + 0x500, 0, 1u << link_id);                     /* stock: phy reset release bit */
-	wr(ch + 0x0a8, 0x1200);                                      /* stock's stride */
+	wr(ch + 0x0a8, 0x1400);                                      /* stock's cold-open stride */
 	wr(ch + 0x010, (uint32_t)phys);
 	wr(wdma + 0x4c4, 0x40);
 	wr(wdma + 0x444, (uint32_t)phys);
@@ -1841,7 +1886,9 @@ cam_capture_front(void)
 			lynx_tlog("lynx_camcap: early stream write failed\n");
 		}
 	}
-	if (!cam_load_imx712(&linkfreq, cam_s->fwname)) {
+	if (cam_s == &sensors[0] && cam_replay_stock()) {
+		linkfreq = 456000000;
+	} else if (!cam_load_imx712(&linkfreq, cam_s->fwname)) {
 		(void)sensor_power(cam_s, false);
 		return;
 	}
