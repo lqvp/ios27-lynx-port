@@ -45,3 +45,14 @@ eeprom (0x50). Some replay entries may be eeprom writes that legitimately NACK
 on the sensor (we ignore nacks). Next capture must include the i2c address in
 the probe (fetch the client pointer or msg addr) so sensor writes can be
 isolated cleanly.
+
+## Probe progress (late night)
+Address-aware kprobe works: dev=%x0 distinguishes devices. Findings:
+- The mode-table writes go through i2c_write_batch (NOT hooked in the
+  singles-only capture); per-frame exposure updates (0202-0205/0340-0341)
+  go through i2c_write singles.
+- Batch probe signature: x1=reg-offset x2=buf x3=size — need memory-fetch
+  decoding of the batch buffer, or hook the batch expansion helper instead.
+- Next capture plan: hook both i2c_write AND the batch path, start the trace
+  BEFORE open-cam2, use a longer open, and isolate the sensor device pointer.
+  Then the replay blob can be built address-clean.
