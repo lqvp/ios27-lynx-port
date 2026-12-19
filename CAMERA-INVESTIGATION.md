@@ -62,3 +62,15 @@ camera.raw all zeros. Config-level fidelity does not change the outcome at all.
 - re/camera-lynx-extract/lynx-imx787-stock.bin — aligned replay blob
   (442 init + session burst + delay markers as 0xffff entries)
 - phone: /data/adb/post-fs-data.d/boottrace.sh — boot-time trace enabler
+
+## cal-if manual obtained (lineage gs201 tree, sparse-checkout)
+drivers/soc/google/cal-if/gs201/ has the full clock manual:
+- DFTMUX_CMU_QCH_CIS_CLK3 register = CMU_TOP + 0x3010, bits: ENABLE=0,
+  CLOCK_REQ=1, IGNORE_FORCE_PM_EN=2 — exactly what the driver already writes
+- CIS_CLK3 chain confirmed: mux 0x101c / div 0x1820 / gate 0x2044 (matches driver)
+- Boot value of the DMYQCH is 2 (CLOCK_REQ); all four qch values were trialed
+  on hardware with no reception change. GATE_DFTMUX enable = the HWACG write to
+  the same qch register — no separate select register exists in the SFR tables.
+- DBG_NFO read-only state registers exist at 0x5020/0x5820 region for the mux/div.
+Conclusion: the clock path is understood as far as the manual goes and matches
+what we do. The remaining failure is outside documented config space.
