@@ -37,3 +37,11 @@
 - /tmp/cold.txt — 664k-line kprobe capture (on relay + local)
 - re/camera-lynx-extract/lynx-imx787-stock.bin — replay blob (367 entries)
 - /tmp/lwprobe1.c — userspace register prober for stock (needs streaming-valid run)
+
+## Late-night addition: bus/address blindness
+The i2w kprobe logs only (off, val), not the device address. All captured writes
+are from lwis_I2C_Bus_1, but that bus carries BOTH the sensor (0x1a) and the
+eeprom (0x50). Some replay entries may be eeprom writes that legitimately NACK
+on the sensor (we ignore nacks). Next capture must include the i2c address in
+the probe (fetch the client pointer or msg addr) so sensor writes can be
+isolated cleanly.
