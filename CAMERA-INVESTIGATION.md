@@ -89,3 +89,14 @@ remaining difference is outside register space entirely:
 The investigation tooling built along the way is solid: tracepoint-based i2c
 capture with full addresses/data, boot-time tracing, userspace lwis prober,
 kprobe mmio capture — all documented and on the phone/repo.
+
+## Power sequencing verified too
+The clk/regulator/gpio trace ordering (mclk+rate first, then LDO12, SLG
+control gpios 505/507, i2c clocks, ldo2, ldo7, reset release last) is already
+what sensor_power() does — confirmed by reading the driver against the trace.
+
+## Status as of morning 2026-12-20
+All software-visible state verified. Remaining hypotheses require either
+hardware measurement or new information (e.g. a working reference implementation,
+the imx787 datasheet, or Qualcomm/Samsung-internal documentation). The driver
+and full tooling are committed; the investigation can resume from this document.
