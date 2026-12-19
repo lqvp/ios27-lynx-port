@@ -1,0 +1,24 @@
+/dts-v1/;
+
+// Google Pixel 7a (lynx), Tensor G2 (gs201). The phone is started by lynxld, the
+// bare-metal loader of hakios-devices-lynx, not by this repository's UEFI loader.
+/ {
+	name = "lynx";
+	description = "Google Pixel 7a";
+	soc = "gs201";
+
+	// lynxld powers the touch rails, takes the touch bus from the AoC, clocks and
+	// initializes USI0 as SPI, and leaves the Goodix GT9895 out of reset. The
+	// kernel driver only polls the controller and the three GPIO keys.
+	features = "touch-lynx";
+
+	backlight {
+		type = "soft";
+	};
+
+	boot {
+		fastboot-product = "lynx";
+		cpus = <7>;                         // core 0 stays with lynxld
+		bootargs = "gpu=0", "wifi=0", "adsp=0", "battmgr=0", "sound=0", "cam=0", "lynx_touch=1", "launchd_unsecure_cache=1", "backlight=1";
+	};
+};

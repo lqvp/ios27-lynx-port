@@ -1,0 +1,11 @@
+--- dp_rx.c
++++ dp_rx.c
+@@ -589,7 +589,7 @@
+ 			ret = ath11k_dp_srng_setup(ar->ab,
+ 						   &dp->rx_mac_buf_ring[i],
+ 						   HAL_RXDMA_BUF, 1,
+-						   dp->mac_id + i, 1024);
++						   dp->mac_id + i, 256);
+ 			if (ret) {
+ 				ath11k_warn(ar->ab, "failed to setup rx_mac_buf_ring %d\n",
+ 					    i);

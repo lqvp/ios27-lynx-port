@@ -1,0 +1,26 @@
+--- mac.c
++++ mac.c
+@@ -6754,13 +6754,16 @@
+ 	ath11k_wmi_pdev_lro_cfg(ar, ar->pdev->pdev_id);
+ 
+ 	/* allow device to enter IMPS */
+-	if (ab->hw_params.idle_ps) {
+-		ret = ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_IDLE_PS_CONFIG,
+-						1, pdev->pdev_id);
+-		if (ret) {
+-			ath11k_err(ab, "failed to enable idle ps: %d\n", ret);
+-			goto err;
+-		}
++	/* A mobile firmware may start with IMPS enabled even when the hardware
++	 * parameters do not ask for it. Say so plainly: without this command the
++	 * PCIe firmware here stops consuming copy-engine commands tens of
++	 * seconds after radio start.
++	 */
++	ret = ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_IDLE_PS_CONFIG,
++					ab->hw_params.idle_ps ? 1 : 0, pdev->pdev_id);
++	if (ret) {
++		ath11k_err(ab, "failed to configure idle ps: %d\n", ret);
++		goto err;
+ 	}
+ 
+ 	mutex_unlock(&ar->conf_mutex);

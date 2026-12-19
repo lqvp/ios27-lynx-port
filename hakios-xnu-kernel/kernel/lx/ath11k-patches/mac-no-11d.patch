@@ -1,0 +1,14 @@
+--- mac.c
++++ mac.c
+@@ -6984,6 +6984,12 @@
+ 	if (!test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ar->ab->wmi_ab.svc_map))
+ 		goto fin;
+ 
++	/* The firmware answers its own 11d scan with the same scan id as the
++	 * host scan beside it. In this small lx scan serializer that makes host
++	 * scans race it: scan commands are then left in CE3 with no scan event.
++	 * Keep one scan, the host's. */
++	goto fin;
++
+ 	if (ath11k_mac_vif_ap_active_any(ar->ab))
+ 		goto fin;

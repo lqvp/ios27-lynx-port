@@ -1,0 +1,25 @@
+/dts-v1/;
+
+// Google Tensor G2 (gs201), as the Pixel 7a's firmware describes it and as
+// hakios-devices-lynx measured it. Only the platform facts needed for a
+// software-rendered first boot are here; there is no Qualcomm clock, RPMh,
+// SPMI, Adreno, TSENS or UFS description because gs201 has none of those blocks.
+/ {
+	name = "gs201";
+	description = "Google Tensor G2 (gs201)";
+
+	platform {
+		// The GIC and the PERIC1/ALIVE blocks the lynx drivers use are inside
+		// 0x10000000..0x1fffffff. lynxld builds the kernel device tree itself;
+		// these values let the board table describe the same machine.
+		io-base = <0x10000000>;
+		io-size = <0x10000000>;
+		gic-dist = <0x10400000>;
+		gic-redist = <0x10440000>;
+		gic-redist-size = <0x100000>;
+		cores = <8>;
+		core-shift = <8>;                   // MPIDR 0x100..0x700
+		small-cores = <0x0f>;               // cores 0..3 are Cortex-A55
+		psci = "smc";
+	};
+};
