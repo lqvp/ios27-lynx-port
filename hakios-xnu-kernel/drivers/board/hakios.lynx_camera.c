@@ -540,13 +540,23 @@ mclk_on(const struct mclk_info *m)
 		    rd(cmu + m->mux), rd(cmu + m->div));
 	}   /* manual gate, HWACG off, value on */
 	rmw(cmu + m->qch, 3u, qch);
+	lynx_tlog("lynx_cam: mclk mode %u mux 0x%x div 0x%x gate 0x%x->0x%x qch 0x%x->0x%x pincon 0x%x dbgmux 0x%x dbgdiv 0x%x\n", mclk_variant,
+	    rd(cmu + m->mux), rd(cmu + m->div), gate_before, rd(cmu + m->gate), qch_before, rd(cmu + m->qch), rd(pins + m->bank),
+	    rd(cmu + m->mux + 0x4000), rd(cmu + m->div + 0x4000));
+}
+
+/* The stock dtbo power-up sequence for the imx787 switches the pin to its mclk
+ * function only as the LAST step, after the rails and after reset release:
+ * "s2mpg13_ldo12, ldo5, ldo4, ldo1, ldo3, ldo8, reset, mclk_on". The CMU clock
+ * itself is enabled early (the clk trace shows that), but the clock only
+ * reaches the sensor's XCLK pin once the pinmux flips. */
+static void
+mclk_pinmux_on(const struct mclk_info *m)
+{
 	rmw(pins + m->bank + 4, 1u, 0);
 	rmw(pins + m->bank + 8, 0xfu, 0);                 /* pull none */
 	rmw(pins + m->bank + 12, 0xfu, 1u);               /* the device tree's drive strength 1 */
 	rmw(pins + m->bank, 0xfu, 0x2u);                /* pin 0, function 2: the clock */
-	lynx_tlog("lynx_cam: mclk mode %u mux 0x%x div 0x%x gate 0x%x->0x%x qch 0x%x->0x%x pincon 0x%x dbgmux 0x%x dbgdiv 0x%x\n", mclk_variant,
-	    rd(cmu + m->mux), rd(cmu + m->div), gate_before, rd(cmu + m->gate), qch_before, rd(cmu + m->qch), rd(pins + m->bank),
-	    rd(cmu + m->mux + 0x4000), rd(cmu + m->div + 0x4000));
 }
 
 static void
@@ -985,8 +995,13 @@ sensor_power(const struct sensor_info *s, bool on)
 				}
 			}
 		}
-		/* Clock has been running since before the rails; release reset now. */
+		/* Stock dtbo order: rails, then reset release, and only THEN the mclk
+		 * pinmux. The sensor boots its own state machine clockless and picks up
+		 * XCLK when it appears; feeding the clock before reset is explicitly not
+		 * what the retail sequence does. */
 		reset_line(s->bus, s->reset_pin, true);
+		delay_for_interval(1, NSEC_PER_MSEC);
+		mclk_pinmux_on(s->mclk);
 		delay_for_interval(1, NSEC_PER_MSEC);
 		lynx_tlog("lynx_cam: %s reset pin dat 0x%x con 0x%x\n", s->name, rd(pins + s->bus->bank + 4), rd(pins + s->bus->bank));
 		delay_for_interval(final_delay_override ? final_delay_override : s->final_delay_ms, NSEC_PER_MSEC);
@@ -1365,43 +1380,75 @@ cam_phy_block(const struct cam_phy_settings *set, const uint8_t *row, unsigned i
 	}
 }
 
-/* The retail kernel's phy program for slave 0, transcribed from the kprobe
- * capture of lwis_ioreg_register_io during a cold camera open: our extracted
- * dcphy.bin table was both incomplete (missing +0x20/+0x64/+0x68) and wrong
- * (+0x0c, +0x1c, +0x34, bias +0x10). The lane blocks live at phy + 0x1c00
- * (clock), 0x1d00/0x1e00 (data), the bias block at phy + 0x1000. */
+/* The dcphy lane program for the main sensor's link, written from the actual
+ * samsung phy-exynos-mipi.c driver manual (gs201 kernel source, variant
+ * 0504_0002 "data lane first") instead of the polluted kprobe transcription:
+ * the earlier values (+0x08=9, +0x0c=0x82b8, +0x10=1, +0x14=0x8600, +0x34=0x32,
+ * +0x64/0x68) were capture garbage and partially contradicted the hardware
+ * manual in every lane. Truth from the driver:
+ *   - lanes are disabled first for an analog logic reset, then 200 us
+ *   - the bias block is programmed before the lanes
+ *   - the clock lane is fully configured and only then enabled
+ *   - each data lane is fully configured and enabled last
+ *   - ANA_CON2 is 2 (clock) and 0x8082+skew bits (data), ANA_CON3 is 0x600,
+ *     ANA_CON7 0x40 on DC lanes, TIME_CON1 is 3, DESKEW_CON4 0x81a
+ *   - nothing touches 0x08/0x0c/0x64/0x68 at all in dcphy mode
+ * Link 1's lane blocks live inside the csis1 phy window: base phy+0x1b00, with
+ * the clock lane at +0x200 and data lanes at +0x000/+0x100/+0x300/+0x400. */
+static uint32_t bootarg_cam_settle = 9;
+
 static void
-cam_phy_lane_stock(vm_offset_t lane)
+cam_phy_lane_manual(vm_offset_t lane, uint32_t ana_con2, uint32_t settle, uint32_t settle_sel, bool clock_lane)
 {
-	wr(lane + 0x00, 1);
-	wr(lane + 0x04, 0x1450);
-	wr(lane + 0x08, 0x9);
-	wr(lane + 0x0c, 0x82b8);
-	wr(lane + 0x10, 0x1);
-	wr(lane + 0x14, 0x8600);
-	wr(lane + 0x18, 0x4000);
-	wr(lane + 0x1c, 0x200);
-	wr(lane + 0x20, 0x638);
-	wr(lane + 0x24, 0x40);
-	wr(lane + 0x30, 0x9);
-	wr(lane + 0x30, 0x0);
-	wr(lane + 0x34, 0x32);
-	wr(lane + 0x64, 0x1503);
-	wr(lane + 0x68, 0x32);
+	wr(lane + 0x04, 0x1450);          /* x_GNR_CON1 */
+	wr(lane + 0x10, ana_con2);        /* x_ANA_CON2 */
+	wr(lane + 0x14, 0x600);           /* x_ANA_CON3 */
+	if (!clock_lane) {
+		wr(lane + 0x24, 0x40);        /* SD_ANA_CON7, DC combo lanes */
+	}
+	wr(lane + 0x30, 0x301);           /* x_TIME_CON0 base */
+	rmw(lane + 0x30, 0xffu, settle);  /* settle in bits 0-7 */
+	rmw(lane + 0x30, 1u << 8, settle_sel << 8);
+	wr(lane + 0x34, 3);               /* x_TIME_CON1 */
+	if (!clock_lane) {
+		rmw(lane + 0x40, 1u, 1u);     /* SD_DESKEW_CON0 calibration enable */
+		wr(lane + 0x50, 0x81a);       /* SD_DESKEW_CON4 */
+	}
+	wr(lane + 0x00, 1);               /* x_GNR_CON0: enable the lane LAST */
 }
 
 static void
 cam_phy_slave0_stock(vm_offset_t phy)
 {
+	static const unsigned int data_blocks[4] = { 0x000, 0x100, 0x300, 0x400 };
+	vm_offset_t base = phy + 0x1b00;   /* csis1 lane window for link 1 */
+	uint32_t settle = bootarg_cam_settle & 0xffu;
+	/* imx787 high-speed mode, ~2-3 Gbps/lane: skew_delay_sel 2, settle_clk_sel 0,
+	 * deskew calibration on. */
+	uint32_t ana2 = 0x8082u | (2u << 8);
+
+	/* analog logic reset: disable the clock lane and every data lane first */
+	wr(base + 0x200, 0);
+	for (unsigned int i = 0; i < 4; i++) {
+		wr(base + data_blocks[i], 0);
+	}
+	delay_for_interval(200, NSEC_PER_USEC);
+
+	/* bias block, shared for the whole dcphy macro */
 	wr(phy + 0x1000, 0x10);
 	wr(phy + 0x1004, 0x110);
 	wr(phy + 0x1008, 0x3223);
-	wr(phy + 0x100c, 0x0);
-	wr(phy + 0x1010, 0x40);
-	cam_phy_lane_stock(phy + 0x1c00);
-	cam_phy_lane_stock(phy + 0x1d00);
-	cam_phy_lane_stock(phy + 0x1e00);
-	lynx_tlog("lynx_camcap: slave0 phy stock program done\n");
+
+	/* clock lane at +0x200 */
+	cam_phy_lane_manual(base + 0x200, 2, settle, 0, true);
+	/* data lanes */
+	for (unsigned int i = 0; i < 4; i++) {
+		cam_phy_lane_manual(base + data_blocks[i], ana2, settle, 0, false);
+	}
+	delay_for_interval(200, NSEC_PER_USEC);
+	lynx_tlog("lynx_camcap: link1 phy manual program done: clk rdback %x/%x/%x d0 %x/%x/%x\n",
+	    rd(base + 0x200), rd(base + 0x210), rd(base + 0x230),
+	    rd(base + 0x000), rd(base + 0x010), rd(base + 0x030));
 }
 
 static bool
@@ -1413,7 +1460,7 @@ cam_phy_on(vm_offset_t phy, vm_offset_t sysreg, vm_offset_t pmu, unsigned int la
 	const uint8_t *row = NULL;
 	uint32_t rate = lane_rate_hz / 1000000;
 	vm_offset_t linkbase = phy + 0x2b00;                 /* link 4's two-lane slave */
-	uint32_t reset_mask = 1u << 4;        /* stock runtime keeps only slave 4 released */
+	uint32_t reset_mask = (1u << 4) | (1u << 1);  /* slave 4 for the front link, slave 1 for the main (imx787/cs1 phy, dtbo reset bit 1) */
 
 	if (!cam_phy_section(fw, fwsize, 0, &set)) {
 		lynx_tlog("lynx_camcap: fw/lynx-dcphy.bin missing or has no D-PHY section\n");
@@ -1897,6 +1944,7 @@ cam_capture_front(void)
 	(void)PE_parse_boot_argn("cam_mclk_pll", &bootarg_cam_mclk_pll, sizeof(bootarg_cam_mclk_pll));
 	(void)PE_parse_boot_argn("cam_sensor", &bootarg_cam_sensor, sizeof(bootarg_cam_sensor));
 	(void)PE_parse_boot_argn("cam_sweep", &bootarg_cam_sweep, sizeof(bootarg_cam_sweep));
+	(void)PE_parse_boot_argn("cam_settle", &bootarg_cam_settle, sizeof(bootarg_cam_settle));
 	cam_s = &sensors[bootarg_cam_sensor == 0 ? 0 : 1];
 	cam_link_id = cam_s->link_id;
 	usi_sel = (cam_s == &sensors[0]) ? &usi_main : &usi_front;
