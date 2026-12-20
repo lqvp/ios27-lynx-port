@@ -173,3 +173,49 @@ Additional facts established this round:
 - The shared PLLs read disabled (con3 bit31=0) in the hakios boot chain;
   trying to enable PLL_SHARED2 or clear CMU_TOP_CONTROLLER_OPTION wedges
   the running system. Do not touch shared PLLs at runtime.
+
+## 2026-12-20 evening: clock SOLVED, sensor streams internally, output wall
+
+### The clock breakthrough (solved)
+The mclk never reached the sensor because of two compounded bugs:
+1. The DFTMUX qch value must be 0x6 (CLOCK_REQ + IGNORE_FORCE_PM_EN), not
+   0x2/0x3. Google's clk driver initializes it via VCLK_QCH_DIS, which sets the
+   ignore-power-management bit. Without it the clock output is power-gated off.
+2. The rmw mask was 3, which physically could never write bit2.
+3. CMU_TOP_CONTROLLER_OPTION bits 28/29 must be cleared, exactly like the
+   earlier CMU_PERIC0 lesson for the i2c clocks.
+Result: FC-RATE history shows ~12 frames per 400ms sustained = the sensor
+sequencer runs at full speed. The RATEPROBE experiment proved the frame rate
+scales with xclk (div1 halves it) and that PLL_SHARED2 is actually running at
+400 MHz (mux3div7 doubles the rate vs oscclk).
+
+### Facts established after the fix
+- Every receiver config register (link/ebuf/wdma/sysreg) reads back bit-exact
+  with the stock live capture.
+- The wrong OSCS-theory writes (0x0808=1, 0x4000=1, 0x3100=5) were removed;
+  stock reads all of them as 0 while streaming.
+- The frequency theory is dead: phy/link stay silent at every xclk rate from
+  12 to 50 MHz.
+- The CCS test pattern produces no output either, so the transmitter stage
+  itself never drives the lanes.
+- Reprogramming the phy lanes after stream-on changes nothing.
+- The sensor's PLL/output registers (0x0300-0x040f) match the stock live
+  values for every register anyone writes; the rest are never written by
+  anyone on stock either.
+
+### Remaining hypothesis space (all analog/power domain)
+1. Power rail exactness: the SLG pmic uses a mailbox protocol (0x11xx register
+   pairs, see the boot capture) whose voltage programming has not been fully
+   decoded. The driver's voltage selectors are best-effort decodes. If the
+   sensor's MIPI output driver rail (DOVDD/MVDD) is wrong, everything digital
+   works but no output is driven - this fits ALL observations.
+2. Reset pulse timing.
+3. The 0xcc00 batch payload write mode (verified only for 5 sample registers).
+4. Something in the 3738 companion-chip (0x24) writes beyond OIS firmware.
+
+### Key data points
+- fc increments 12/400ms at mux0div0 (24.576 MHz), 6/400ms at div1, 24/400ms
+  at mux3div7 (400/8 = 50 MHz). Sensor comms die at mux3div0.
+- phy lane status registers read 0 on both stock and xnu (not informative).
+- sysreg500 reads 0x2 on stock, 0x12 on xnu (extra bit4 = front phy reset,
+  believed harmless).
