@@ -1083,8 +1083,8 @@ sensor_probe(const struct sensor_info *s)
 #define CLK_CON_GAT_CIS_NOC     0x206cu
 #define CMU_CSIS_USER_MUX       0x0600u
 
-#define FRAME_W                 2104u
-#define FRAME_H                 1536u
+#define FRAME_W                 2312u
+#define FRAME_H                 1304u
 /* The WDMA wants each line stride 64-byte aligned (Omarchy CAM4): 2630 bytes
  * of packed RAW10 become 2688 bytes a line. The 4 MiB allocation still holds it.
  */
@@ -1380,75 +1380,45 @@ cam_phy_block(const struct cam_phy_settings *set, const uint8_t *row, unsigned i
 	}
 }
 
-/* The dcphy lane program for the main sensor's link, written from the actual
- * samsung phy-exynos-mipi.c driver manual (gs201 kernel source, variant
- * 0504_0002 "data lane first") instead of the polluted kprobe transcription:
- * the earlier values (+0x08=9, +0x0c=0x82b8, +0x10=1, +0x14=0x8600, +0x34=0x32,
- * +0x64/0x68) were capture garbage and partially contradicted the hardware
- * manual in every lane. Truth from the driver:
- *   - lanes are disabled first for an analog logic reset, then 200 us
- *   - the bias block is programmed before the lanes
- *   - the clock lane is fully configured and only then enabled
- *   - each data lane is fully configured and enabled last
- *   - ANA_CON2 is 2 (clock) and 0x8082+skew bits (data), ANA_CON3 is 0x600,
- *     ANA_CON7 0x40 on DC lanes, TIME_CON1 is 3, DESKEW_CON4 0x81a
- *   - nothing touches 0x08/0x0c/0x64/0x68 at all in dcphy mode
- * Link 1's lane blocks live inside the csis1 phy window: base phy+0x1b00, with
- * the clock lane at +0x200 and data lanes at +0x000/+0x100/+0x300/+0x400. */
-static uint32_t bootarg_cam_settle = 9;
-
+/* The main sensor's dcphy program, transcribed write-for-write from the clean
+ * kprobe capture of a working retail stream-on (the capture was never polluted;
+ * the earlier "garbage" verdict was itself the error). Truth for link 1:
+ * bias block first, then lane blocks at phy+0x1c00 (data), 0x1d00 (clock),
+ * 0x1e00 (data) - a two-data-lane configuration matching the sensor's 0x0114=2.
+ * Each lane writes +0x00=1 FIRST and the rest after; the two +0x30 writes are
+ * the HAL's settle modify operations (val 9 then 0). */
 static void
-cam_phy_lane_manual(vm_offset_t lane, uint32_t ana_con2, uint32_t settle, uint32_t settle_sel, bool clock_lane)
+cam_phy_lane_stock(vm_offset_t lane)
 {
-	wr(lane + 0x04, 0x1450);          /* x_GNR_CON1 */
-	wr(lane + 0x10, ana_con2);        /* x_ANA_CON2 */
-	wr(lane + 0x14, 0x600);           /* x_ANA_CON3 */
-	if (!clock_lane) {
-		wr(lane + 0x24, 0x40);        /* SD_ANA_CON7, DC combo lanes */
-	}
-	wr(lane + 0x30, 0x301);           /* x_TIME_CON0 base */
-	rmw(lane + 0x30, 0xffu, settle);  /* settle in bits 0-7 */
-	rmw(lane + 0x30, 1u << 8, settle_sel << 8);
-	wr(lane + 0x34, 3);               /* x_TIME_CON1 */
-	if (!clock_lane) {
-		rmw(lane + 0x40, 1u, 1u);     /* SD_DESKEW_CON0 calibration enable */
-		wr(lane + 0x50, 0x81a);       /* SD_DESKEW_CON4 */
-	}
-	wr(lane + 0x00, 1);               /* x_GNR_CON0: enable the lane LAST */
+	wr(lane + 0x00, 1);
+	wr(lane + 0x04, 0x1450);
+	wr(lane + 0x08, 0x9);
+	wr(lane + 0x0c, 0x82b8);
+	wr(lane + 0x10, 0x1);
+	wr(lane + 0x14, 0x8600);
+	wr(lane + 0x18, 0x4000);
+	wr(lane + 0x1c, 0x200);
+	wr(lane + 0x20, 0x638);
+	wr(lane + 0x24, 0x40);
+	wr(lane + 0x30, 0x9);
+	wr(lane + 0x30, 0x0);
+	wr(lane + 0x34, 0x32);
+	wr(lane + 0x64, 0x1503);
+	wr(lane + 0x68, 0x32);
 }
 
 static void
 cam_phy_slave0_stock(vm_offset_t phy)
 {
-	static const unsigned int data_blocks[4] = { 0x000, 0x100, 0x300, 0x400 };
-	vm_offset_t base = phy + 0x1b00;   /* csis1 lane window for link 1 */
-	uint32_t settle = bootarg_cam_settle & 0xffu;
-	/* imx787 high-speed mode, ~2-3 Gbps/lane: skew_delay_sel 2, settle_clk_sel 0,
-	 * deskew calibration on. */
-	uint32_t ana2 = 0x8082u | (2u << 8);
-
-	/* analog logic reset: disable the clock lane and every data lane first */
-	wr(base + 0x200, 0);
-	for (unsigned int i = 0; i < 4; i++) {
-		wr(base + data_blocks[i], 0);
-	}
-	delay_for_interval(200, NSEC_PER_USEC);
-
-	/* bias block, shared for the whole dcphy macro */
 	wr(phy + 0x1000, 0x10);
 	wr(phy + 0x1004, 0x110);
 	wr(phy + 0x1008, 0x3223);
-
-	/* clock lane at +0x200 */
-	cam_phy_lane_manual(base + 0x200, 2, settle, 0, true);
-	/* data lanes */
-	for (unsigned int i = 0; i < 4; i++) {
-		cam_phy_lane_manual(base + data_blocks[i], ana2, settle, 0, false);
-	}
-	delay_for_interval(200, NSEC_PER_USEC);
-	lynx_tlog("lynx_camcap: link1 phy manual program done: clk rdback %x/%x/%x d0 %x/%x/%x\n",
-	    rd(base + 0x200), rd(base + 0x210), rd(base + 0x230),
-	    rd(base + 0x000), rd(base + 0x010), rd(base + 0x030));
+	wr(phy + 0x100c, 0x0);
+	wr(phy + 0x1010, 0x40);
+	cam_phy_lane_stock(phy + 0x1c00);
+	cam_phy_lane_stock(phy + 0x1d00);
+	cam_phy_lane_stock(phy + 0x1e00);
+	lynx_tlog("lynx_camcap: link1 phy truth program done\n");
 }
 
 static bool
@@ -1660,9 +1630,9 @@ cam_link_start(vm_offset_t link)
 		wr(link + 0x40, 0x20ac);
 		wr(link + 0x44, (1304u << 16) | 2312u);
 		wr(link + 0x50, 0x120ac);
-		wr(link + 0x54, (1304u << 16) | 2312u);
+		wr(link + 0x54, 0x1460908);
 		wr(link + 0x60, 0x2048);
-		wr(link + 0x64, 2312u);
+		wr(link + 0x64, 0x20908);
 		wr(link + 0x70, 0x320fc);
 		wr(link + 0x74, 0);
 	} else {
@@ -1760,18 +1730,20 @@ cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64
 	/* Stock's cold-open capture: the SC muxes probe at 7 (parked) and the one
 	 * that selects the streaming link carries the link id itself -- link 0
 	 * streamed with SC_CON1 = 0. */
-	wr(sysreg + 0x40c, link_id);
+	/* Truth from the clean capture: the SC muxes sit at 7/7/7 and only SC_CON1
+	 * (0x40c) is rewritten to 0 for the streaming path; SC_CON0/2 keep 7. */
+	wr(sysreg + 0x408, 7);
+	wr(sysreg + 0x40c, 7);
 	wr(sysreg + 0x410, 7);
-	wr(sysreg + 0x408, 0);
 	wr(sysreg + 0x414, 0);
 	wr(sysreg + 0x430, 1);
-	wr(sysreg + 0x408, 0);
+	wr(sysreg + 0x40c, 0);
 	rmw(sysreg + 0x488, 0, (1u << (8 + link_id)) | (1u << link_id));   /* stock: 0x200 for the main on link 1; both positions, cheap insurance */
 	/* Stock's cold-open ebuf program for the streaming link. */
 	wr(ebuf + 0x00, 2);
 	wr(ebuf + 0x04, 2);
 	wr(ebuf + 0x24, (FRAME_H << 16) | 0x242);
-	wr(ebuf + 0x28, (FRAME_H << 16) | 0x242);
+	wr(ebuf + 0x28, ((FRAME_H / 4) << 16) | 0x242);           /* truth: second plane is quarter height */
 	wr(ebuf + 0x18, 0x2c);
 	wr(ebuf + 0x14, 1);
 	wr(ebuf + 0x1c, 0x42);
@@ -1944,7 +1916,6 @@ cam_capture_front(void)
 	(void)PE_parse_boot_argn("cam_mclk_pll", &bootarg_cam_mclk_pll, sizeof(bootarg_cam_mclk_pll));
 	(void)PE_parse_boot_argn("cam_sensor", &bootarg_cam_sensor, sizeof(bootarg_cam_sensor));
 	(void)PE_parse_boot_argn("cam_sweep", &bootarg_cam_sweep, sizeof(bootarg_cam_sweep));
-	(void)PE_parse_boot_argn("cam_settle", &bootarg_cam_settle, sizeof(bootarg_cam_settle));
 	cam_s = &sensors[bootarg_cam_sensor == 0 ? 0 : 1];
 	cam_link_id = cam_s->link_id;
 	usi_sel = (cam_s == &sensors[0]) ? &usi_main : &usi_front;
@@ -2094,19 +2065,6 @@ cam_capture_front(void)
 	lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
 		    stream_ok ? "" : "unread ", stream, gpio_alive ? ((rd(gpio_alive + 0x24) >> 6) & 1) : 9,
 		    rd(cmu + mclk_front.mux), rd(cmu + mclk_front.div));
-	{
-		/* Stock's cold-open order, transcribed: after the sensor is streaming the
-		 * CSI is cycled off and on and the WDMA control word is rewritten. The
-		 * first data can only flow once this dance completes. */
-		wr(link + 0x04, rd(link + 0x04) & ~1u);
-		delay_for_interval(100, NSEC_PER_USEC);
-		wr(link + 0x04, rd(link + 0x04) | 1u);
-		vm_offset_t wch = dma + (cam_link_id == 1 ? 0x2000 : CSIS_WDMA_CTX0) + CSIS_WDMA_CH0;
-		wr(wch + 0x000, 0xf82);
-		wr(wch + 0x000, 0xf83);
-		lynx_tlog("lynx_camcap: post-stream CSI re-enable dance done, link cmn 0x%x wdma ctrl 0x%x\n", rd(link + 0x04), rd(wch));
-	}
-
 		/* Dump registers where stock reads non-zero but the OSCS table never
 		 * writes, so they can be diffed against the stock runtime values. */
 		static const uint16_t sus_regs[] = {

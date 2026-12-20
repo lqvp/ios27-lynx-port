@@ -127,3 +127,17 @@ the relay is back to capture the TRUE link/ebuf/dma/phy io entries.
 - exact SETTLE value (bootarg cam_settle, images prepared for 9/17/31)
 - lane count confirmation (4 assumed)
 - whether HAL writes anything beyond what the manual describes
+
+## CORRECTION of the correction: the kprobe capture was never polluted
+Re-decoding with decimal offsets: i2w lines match the sensor init exactly
+(off 310 = 0x136 val 24 = 0x18), and the mmio capture contains the complete
+working stream-on sequence. The "pollution" verdict was the error.
+Recovered truth:
+- sensor init 355 writes + pre-stream burst + 0x0100=1 (THE stream enable,
+  it IS written at stream-on - earlier "never written" was wrong)
+- frame cycle: group-hold 0x104=1, exposure writes, 0x104=0 every ~66ms
+- phy lanes at phy+0x1c00/1d00/1e00 with the "weird" values - all genuine
+- 2 data lanes config matching sensor 0x0114=2
+- exact receiver sequence documented in the driver comments
+- frame mode 2312x1304, stride 0x1400, fmt 0x1e
+- replay blob regenerated: 372 entries, 3-byte big-endian format
