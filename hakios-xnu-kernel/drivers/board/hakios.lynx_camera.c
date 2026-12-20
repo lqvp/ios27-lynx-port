@@ -471,6 +471,30 @@ static const struct mclk_info mclk_uw = { GPP3, 0x1010, 0x1814, 0x2038, 0x3004 }
  * mdiv/pdiv/sdiv live in CON3, kdiv in CON4, enable bit31 and output mux bit4
  * in CON0. mdiv 101 + kdiv 36864/65536 = x101.5625 of 24.576 MHz = exactly
  * 2496 MHz; sdiv 3 -> 312 MHz; the CIS divider /12 -> exactly 26 MHz. */
+/* PLL_SHARED2 is off in the hakios boot chain (con3 bit31 reads 0) but it is
+ * the parent stock selects for the CIS mclk mux. It is a pll0517x integer PLL:
+ * mdiv 358 pdiv 11 sdiv 0 of 24.576 MHz = 800.1 MHz. */
+static void
+shared2_pll_on(void)
+{
+	uint32_t con3 = rd(cmu + 0x1cc);
+	if (con3 & (1u << 31)) {
+		return;
+	}
+	lynx_tlog("lynx_cam: shared2 enabling, con3 was 0x%x\n", con3);
+	wr(cmu + 0x1cc, (1u << 31) | (1u << 28) | (358u << 16) | (11u << 8) | 0u);
+	delay_for_interval(100, NSEC_PER_USEC);
+	for (int i = 0; i < 5000; i++) {
+		if (rd(cmu + 0x1cc) & (1u << 29)) {
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_USEC);
+	}
+	wr(cmu + 0x1c0, 1u << 4);                          /* CON0: select the PLL output */
+	lynx_tlog("lynx_cam: shared2 con3 0x%x lock %s\n", rd(cmu + 0x1cc),
+	    (rd(cmu + 0x1cc) & (1u << 29)) ? "yes" : "NO");
+}
+
 static bool spare_pll_ready;
 static void
 spare_pll_26m(void)
@@ -582,7 +606,9 @@ mclk_pinmux_on(const struct mclk_info *m)
 	 * reaches the pad; a flat line means it never leaves the CMU. */
 	if (m == &mclk_main) {
 		uint32_t save = rd(pins + m->bank);
-		wr(pins + m->bank, (save & ~0xfu) | 1u);          /* function 1 = gpio input */
+		/* fn2 stays: the clock only drives the pad in function mode, so input
+		 * mode sampling measured a floating pad. The exynos DAT register reads
+		 * the pad level in any mode, so sample without touching CON. */
 		delay_for_interval(20, NSEC_PER_USEC);
 		uint32_t prev = (rd(pins + m->bank + 4) & 1u), trans = 0, ones = 0;
 		for (unsigned i = 0; i < 20000; i++) {
@@ -595,6 +621,73 @@ mclk_pinmux_on(const struct mclk_info *m)
 		}
 		wr(pins + m->bank, save);
 		lynx_tlog("lynx_cam: MCLK PINSAMPLE trans %u ones %u of 20000 (toggling means clock reaches the pad)\n", trans, ones);
+		/* Positive control: drive the pad as a gpio output and toggle it in a
+		 * busy loop - the sampler must see transitions, proving the DAT read
+		 * path works on this pin. */
+		{
+			wr(pins + m->bank, (save & ~0xfu) | 1u);      /* output */
+			uint32_t pv = 0, tr = 0;
+			for (unsigned i = 0; i < 20000; i++) {
+				uint32_t bit = i & 1u;
+				rmw(pins + m->bank + 4, 1u, bit);
+				uint32_t v = rd(pins + m->bank + 4) & 1u;
+				if (v != pv) {
+					tr++;
+					pv = v;
+				}
+			}
+			lynx_tlog("lynx_cam: MCLK POSCTL trans %u of 20000 (must be nonzero)\n", tr);
+		}
+		/* mux parent 3 per the vclk LUT, div 15 for ~25-26.7 MHz, resample.
+		 * Also log whether PLL_SHARED2 is even running: its CON3 enable/stable. */
+		lynx_tlog("lynx_cam: shared2 con3 0x%x con0 0x%x shared1 con3 0x%x\n",
+		    rd(cmu + 0x1cc), rd(cmu + 0x1c0), rd(cmu + 0x1ac));
+		{
+			uint32_t smux = rd(cmu + m->mux), sdiv = rd(cmu + m->div);
+			rmw(cmu + m->mux, 7u, 3u);
+			rmw(cmu + m->div, 0x1fu, 15u);
+			wr(pins + m->bank, save & ~0xfu);
+			delay_for_interval(50, NSEC_PER_USEC);
+			uint32_t pv = rd(pins + m->bank + 4) & 1u, tr = 0;
+			for (unsigned i = 0; i < 20000; i++) {
+				uint32_t v = rd(pins + m->bank + 4) & 1u;
+				if (v != pv) {
+					tr++;
+					pv = v;
+				}
+			}
+			lynx_tlog("lynx_cam: MCLK mux3div15 trans %u\n", tr);
+			wr(cmu + m->mux, smux);
+			wr(cmu + m->div, sdiv);
+		}
+		/* Which clock (if any) can drive this pad: force-enable every CIS
+		 * clock 0..7 chain (mux oscclk, div0, gate both bits, qch 3) and
+		 * re-sample. A toggling config names the clock that owns the pad. */
+		for (uint32_t c = 0; c < 8; c++) {
+			uint32_t muxo = 0x1010 + c * 4, divo = 0x1814 + c * 4,
+			    gateo = 0x2038 + c * 4, qcho = 0x3004 + c * 4;
+			uint32_t sg = rd(cmu + gateo), sq = rd(cmu + qcho), sm = rd(cmu + muxo), sd = rd(cmu + divo);
+			rmw(cmu + muxo, 7u, 0u);
+			rmw(cmu + divo, 0x1fu, 0u);
+			wr(cmu + gateo, 0x300000u);
+			wr(cmu + qcho, 3u);
+			wr(pins + m->bank, (save & ~0xfu));
+			delay_for_interval(50, NSEC_PER_USEC);
+			uint32_t pv = rd(pins + m->bank + 4) & 1u, tr = 0;
+			for (unsigned i = 0; i < 20000; i++) {
+				uint32_t v = rd(pins + m->bank + 4) & 1u;
+				if (v != pv) {
+					tr++;
+					pv = v;
+				}
+			}
+			lynx_tlog("lynx_cam: MCLKSWEEP clk%u trans %u\n", c, tr);
+			wr(cmu + gateo, sg);
+			wr(cmu + qcho, sq);
+			wr(cmu + muxo, sm);
+			wr(cmu + divo, sd);
+		}
+		wr(pins + m->bank, save);
 	}
 }
 
