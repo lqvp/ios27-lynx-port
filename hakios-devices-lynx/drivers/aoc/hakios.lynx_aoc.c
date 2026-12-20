@@ -60,16 +60,17 @@
  * (android-gs-lynx-5.10-android15), and the Pixel 8a's hakios.akita_aoc.c, whose structure this follows.
  */
 #include <kern/clock.h>
-#include <kern/thread_call.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/startup.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved here */
 #include <vm/pmap.h>
-#include <sys/hakios.audio.h>
+#include <sys/board/audio.h>
 #include <kern/kalloc.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
@@ -78,6 +79,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_map_address_t pmap_map(vm_map_address_t virt, vm_offset_t start, vm_offset_t end, vm_prot_t prot, unsigned int flags);
 extern uint64_t kvtophys(vm_offset_t va);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern int lynx_acpm_pmic13_read(uint8_t reg, uint32_t *value);
+extern int lynx_acpm_pmic13_update(uint8_t reg, uint32_t bits, uint32_t mask, uint32_t *value);
+extern void IOSleep(int milliseconds);
+extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
     thread_t *new_thread);
 /* Every lynx driver logs through the touch driver's lynx_tlog (printf and the ramoops console the loader reads). */
@@ -305,11 +310,16 @@ sysmmu_install(const uint32_t *windows, uint32_t count)
 		return;
 	}
 	for (uint32_t i = 0; i < count; i++) {
-		uint64_t aoc_va = (uint64_t)windows[3 * i], pa = (uint64_t)windows[3 * i + 1] | (uint64_t)windows[3 * i + 2] << 32;
-		uint32_t idx = (uint32_t)(aoc_va >> 20);
+		uint64_t aoc_va = (uint64_t)windows[4 * i], pa = (uint64_t)windows[4 * i + 1] | (uint64_t)windows[4 * i + 2] << 32;
+		uint32_t len = windows[4 * i + 3];
 
-		/* the carve-out is shareable (the AoC and the AP share it); the MMIO windows are device memory */
-		*(volatile uint32_t *)(table + idx * 4) = sysmmu_section(pa, aoc_va == AOC_DRAM_AOC);
+		/* the carve-out is shareable (the AoC and the AP share it); the MMIO windows are device memory. Every
+		 * window is described in 1 MiB sections, not only by its first section. */
+		for (uint32_t off = 0; off < len; off += 1u << 20) {
+			uint32_t idx = (uint32_t)((aoc_va + off) >> 20);
+
+			*(volatile uint32_t *)(table + idx * 4) = sysmmu_section(pa + off, aoc_va == AOC_DRAM_AOC);
+		}
 	}
 	/* the table cleaned to memory: the System MMU reads it through its own bus master */
 	for (vm_offset_t line = table; line < table + SYSMMU_LV1_SIZE; line += 64) {
@@ -394,8 +404,10 @@ aoc_write(vm_offset_t svc, const void *msg, uint32_t len)
 		return false;
 	}
 	vm_offset_t slot = ipc_base + off + size * (tx % slots);
-	*(volatile uint32_t *)slot = len;                       /* struct aoc_ipc_message_header: length, 3 reserved */
-	*(volatile uint32_t *)(slot + 4) = 0;
+	*(volatile uint16_t *)slot = (uint16_t)len;             /* struct aoc_ipc_message_header: length, 3 reserved u16 (8 bytes) */
+	*(volatile uint16_t *)(slot + 2) = 0;
+	*(volatile uint16_t *)(slot + 4) = 0;
+	*(volatile uint16_t *)(slot + 6) = 0;
 	for (uint32_t i = 0; i < len; i++) {
 		*(volatile uint8_t *)(slot + 8 + i) = ((const uint8_t *)msg)[i];
 	}
@@ -432,6 +444,42 @@ aoc_read(vm_offset_t svc, void *buf, uint32_t cap, int ms)
 	}
 	return -1;
 }
+
+/* The USF sensor client (hakios.lynx_usf.c) uses the same IPC primitives, without exposing the audio-only
+ * command wrapper above. The service header remains owned here. */
+void *
+lynx_aoc_usf_service(const char *name)
+{
+	return (void *)aoc_service(name);
+}
+
+bool
+lynx_aoc_usf_write(void *svc, const void *msg, uint32_t len)
+{
+	return aoc_write((vm_offset_t)svc, msg, len);
+}
+
+int
+lynx_aoc_usf_read(void *svc, void *buf, uint32_t cap, int ms)
+{
+	return aoc_read((vm_offset_t)svc, buf, cap, ms);
+}
+
+void
+lynx_aoc_usf_describe(void *svc)
+{
+	vm_offset_t h = (vm_offset_t)svc;
+	uint32_t flags = rd(h, 32);
+	unsigned type = (flags >> 16) & 7;
+
+	for (int dir = 0; dir < 2; dir++) {
+		vm_offset_t r = region(h, dir);
+		lynx_tlog("lynx aoc: usf service flags 0x%x type %u irq %u, dir%d off 0x%x size 0x%x slots %u tx/rx %u/%u wp/rp %u/%u\n",
+		    flags, type, (flags >> 19) & 0x1f, dir, rd(r, 0), rd(r, 4), rd(r, 8), rd(r, 12), rd(r, 16), rd(r, 20), rd(r, 24));
+	}
+}
+
+extern void lynx_usf_start(void);
 
 /* an audio command round trip on SERVICE (aoc_alsa_hw.c's aoc_audio_control): old replies dropped, the command, its reply */
 static int
@@ -1039,16 +1087,87 @@ aoc_disk_file(uint64_t *size)
 
 /* the six System MMU windows the firmware's image header lists, before we have read it (its own copy says the same;
  * keeping them here means the SysMMU can be installed before the GSA load, as stock does). */
-static const uint32_t sysmmu_windows[6][3] = {
-	{ 0x98000000u, 0x94000000u, 0 },     /* the carve-out, 48 MiB */
-	{ 0x9b000000u, 0x97000000u, 0 },     /* xhci-dma, 4 MiB */
-	{ 0x9e000000u, 0x18200000u, 0 },     /* APM/AoC mailboxes, 2 MiB */
-	{ 0x9e200000u, 0x17c00000u, 0 },     /* the GSA block, 1 MiB */
-	{ 0x9e500000u, 0x11200000u, 0 },     /* USB PHY/dwc3, 1 MiB */
-	{ 0x9e300000u, 0x40000000u, 0 },     /* PCIe ch0 outbound, 1 MiB */
+static const uint32_t sysmmu_windows[6][4] = {
+	{ 0x98000000u, 0x94000000u, 0, 48u << 20 },     /* the carve-out */
+	{ 0x9b000000u, 0x97000000u, 0, 4u << 20 },      /* xhci-dma */
+	{ 0x9e000000u, 0x18200000u, 0, 2u << 20 },      /* APM/AoC mailboxes */
+	{ 0x9e200000u, 0x17c00000u, 0, 1u << 20 },      /* the GSA block */
+	{ 0x9e500000u, 0x11200000u, 0, 1u << 20 },      /* USB PHY/dwc3 */
+	{ 0x9e300000u, 0x40000000u, 0, 1u << 20 },      /* PCIe ch0 outbound */
 };
 
 static void aoc_boot_image(const uint8_t *f, uint64_t size);
+
+
+/*
+ * The sensors' two supplies (stock's sensor_power_list): sensor_1v8 is S2MPG13 LDO7S at 1.8 V
+ * (register 0x32, voltage code 0x2c) and sensor_3v3 its LDO5S at 3.3 V (0x30, code 0x3c); bits
+ * 7:6 enable. They are boot-on and survive a warm reboot. Google's driver power-cycles them
+ * around an AoC restart because the I3C LSM6DSV otherwise keeps the previous AoC session's
+ * state and the new AoC never finds the accelerometer. Off in reverse order, 150 ms, on in
+ * stock's order. Only these two registers' enable bits are written; a rail whose voltage code
+ * is not stock's is left alone.
+ */
+#define SENSOR_LDO5S_CTRL       0x30u
+#define SENSOR_LDO7S_CTRL       0x32u
+#define SENSOR_LDO5S_VSEL       0x3cu
+#define SENSOR_LDO7S_VSEL       0x2cu
+#define PMIC_LDO_ENABLE         0xc0u
+
+static bool
+sensor_rail(uint8_t reg, uint8_t vsel, bool on, const char *name)
+{
+	uint32_t before = 0, after = 0;
+	int e = lynx_acpm_pmic13_read(reg, &before);
+
+	if (e != 0) {
+		lynx_tlog("lynx aoc: %s: ACPM read error %d: the rail is left as it is\n", name, e);
+		return false;
+	}
+	if (!on && (before & PMIC_LDO_ENABLE) == 0) {
+		return true;
+	}
+	if (on && (before & PMIC_LDO_ENABLE) != 0) {
+		return true;
+	}
+	if (on && (before & 0x3fu) != vsel) {
+		lynx_tlog("lynx aoc: %s: off, but its voltage code 0x%02x is not stock's 0x%02x: NOT enabled\n", name,
+		    before & 0x3fu, vsel);
+		return false;
+	}
+	e = lynx_acpm_pmic13_update(reg, on ? PMIC_LDO_ENABLE : 0, PMIC_LDO_ENABLE, NULL);
+	(void)lynx_acpm_pmic13_read(reg, &after);
+	lynx_tlog("lynx aoc: %s: %s: err %d, ctrl 0x%02x -> 0x%02x\n", name, on ? "on" : "off", e, before, after);
+	return e == 0 && (after & PMIC_LDO_ENABLE) == (on ? PMIC_LDO_ENABLE : 0);
+}
+
+static void
+sensor_rails_for_aoc(void)
+{
+	uint32_t rails = 1, l5 = 0, l7 = 0;
+	bool was_on;
+
+	PE_parse_boot_argn("aoc_rails", &rails, sizeof(rails));
+	if (rails == 0) {
+		lynx_tlog("lynx aoc: sensor rails left as they are (aoc_rails=0)\n");
+		return;
+	}
+	if (lynx_acpm_pmic13_read(SENSOR_LDO5S_CTRL, &l5) != 0 || lynx_acpm_pmic13_read(SENSOR_LDO7S_CTRL, &l7) != 0) {
+		lynx_tlog("lynx aoc: sensor rails: ACPM did not answer; left as they are\n");
+		return;
+	}
+	was_on = (l5 & PMIC_LDO_ENABLE) != 0 || (l7 & PMIC_LDO_ENABLE) != 0;
+	if (was_on) {
+		lynx_tlog("lynx aoc: sensor rails were on across the reboot (LDO5S 0x%02x LDO7S 0x%02x): cycling them for the I3C IMU\n",
+		    l5, l7);
+		(void)sensor_rail(SENSOR_LDO5S_CTRL, SENSOR_LDO5S_VSEL, false, "sensor_3v3/LDO5S");
+		(void)sensor_rail(SENSOR_LDO7S_CTRL, SENSOR_LDO7S_VSEL, false, "sensor_1v8/LDO7S");
+		delay(150000);
+	}
+	bool on7 = sensor_rail(SENSOR_LDO7S_CTRL, SENSOR_LDO7S_VSEL, true, "sensor_1v8/LDO7S");
+	bool on5 = sensor_rail(SENSOR_LDO5S_CTRL, SENSOR_LDO5S_VSEL, true, "sensor_3v3/LDO5S");
+	lynx_tlog("lynx aoc: sensor rails: %s\n", on7 && on5 ? "ON" : "NOT BOTH ON: physical sensors may be missing");
+}
 
 static void
 aoc_boot(void)
@@ -1091,6 +1210,8 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 		lynx_tlog("lynx aoc: not an image this driver knows how to load\n");
 		return;
 	}
+
+	sensor_rails_for_aoc();
 
 	/* request_aoc_on: BLK_AOC's power (the APM turns it on; the acknowledge is the AoC's state) */
 	wr(aoc_req, 0, 1);
@@ -1182,7 +1303,9 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 
 	/* the firmware's parameters at the IPC area (aoc_pass_fw_information): magic, then key/size/value triples */
 	vm_offset_t chip = ml_io_map(CHIPID_PHYS, 0x1000);
-	uint32_t chip_type = chip ? rd(chip, 0) & 0xf : 0, r10 = chip ? rd(chip, 0x10) : 0;
+	uint32_t r0 = chip ? rd(chip, 0) : 0, r10 = chip ? rd(chip, 0x10) : 0;
+	uint32_t chip_type = (r0 | ((r10 & 0x00f00000u) >> 20)) & 0xff;      /* gs_chipid_get_type(), gs201 */
+	uint32_t chip_product = r0 & 0xfffff000u;                              /* gs_chipid_get_product_id() */
 	uint32_t chip_rev = (((r10 >> 20) & 0xf) << 4) | ((r10 >> 16) & 0xf);
 	uint32_t top = AOC_DRAM_SIZE, sensor = top - (4u << 20), playback = sensor - 0x4000, capture = playback - 0x10000;
 	const uint32_t kv[][2] = {
@@ -1192,9 +1315,10 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 		{ 0x1007, (uint32_t)(AOC_DRAM_AOC + sensor) }, { 0x1008, 4u << 20 },
 		{ 0x100C, (uint32_t)(AOC_DRAM_AOC + playback) }, { 0x100D, 0x4000 },
 		{ 0x100E, (uint32_t)(AOC_DRAM_AOC + capture) }, { 0x100F, 0x10000 },
-		{ 0x1009, 0 }, { 0x100A, 0 }, { 0x100B, 0 }, { 0x1010, 0 },     /* VNOM, monitor mode, UART, ultrasonic */
+		{ 0x1009, 1 }, { 0x100A, 0 }, { 0x100B, 0 }, { 0x1010, 0 },     /* force VNOM (gs201 default), monitor mode, UART, ultrasonic */
 		{ 0x1011, (uint32_t)mach_absolute_time() },             /* a seed */
 		{ 0x1012, chip_rev }, { 0x1013, chip_type }, { 0x1014, 1 }, { 0x1015, 0 },   /* the chip, gnss-type 1 */
+		{ 0x1016, chip_product }, { 0x1017, 0 },                         /* product id, Wi-Fi chip (absent in the lynx DT: 0) */
 	};
 	volatile uint32_t *p = (volatile uint32_t *)(dram + image_size);
 	uint32_t num = sizeof(kv) / sizeof(kv[0]);
@@ -1207,8 +1331,8 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 		p[5 + 3 * i] = kv[i][1];
 	}
 	__builtin_arm_dsb(0xf);
-	lynx_tlog("lynx aoc: parameters written (chip type %u revision 0x%x); the AoC started through the GSA\n", chip_type,
-	    chip_rev);
+	lynx_tlog("lynx aoc: parameters written (chip type %u revision 0x%x, product 0x%x); the AoC started through the GSA\n", chip_type,
+	    chip_rev, chip_product);
 
 	if (lynx_trusty_aoc_cmd(GSA_AOC_START, &state) != 0) {      /* GSA_AOC_START */
 		lynx_tlog("lynx aoc: GSA_AOC_START refused: the AoC not started (a Trusty client is needed on gs201)\n");
@@ -1230,6 +1354,8 @@ aoc_boot_image(const uint8_t *f, uint64_t size)
 			ipc_base = dram + image_size;
 			ipc_room = AOC_DRAM_SIZE - image_size;
 			aoc_talk();
+
+			lynx_usf_start();       /* boot-arg usf=1: the sensors on this AoC */
 
 			PE_parse_boot_argn("aocsink", &aocsink, sizeof(aocsink));
 			PE_parse_boot_argn("aocep", &aocep, sizeof(aocep));
@@ -1317,12 +1443,20 @@ lynx_aoc_start(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 }
 
-__startup_func
 static void
+lynx_aoc_delay_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	/* A thread of its own, not a thread-call: the loader-return and Wi-Fi timers sharing the
+	 * callout thread must not be able to keep the AoC from ever starting. */
+	IOSleep(mode >= 3 ? 25000 : 3000);
+	lynx_aoc_start(NULL, NULL);
+	thread_terminate(current_thread());
+}
+
+void
 lynx_aoc_init(void)
 {
-	static thread_call_t start;
-	uint64_t deadline;
+	thread_t thread;
 
 	if (!PE_parse_boot_argn("aoc", &mode, sizeof(mode)) || mode == 0) {
 		return;
@@ -1336,9 +1470,11 @@ lynx_aoc_init(void)
 		lynx_tlog("lynx aoc: could not map its registers\n");
 		return;
 	}
-	start = thread_call_allocate(lynx_aoc_start, NULL);
 	/* (aoc=3 at 25 s: after the USB log is up -- a load that killed the kernel at 3 s would leave no line of it) */
-	clock_interval_to_deadline(mode >= 3 ? 25 : 3, NSEC_PER_SEC, &deadline);
-	thread_call_enter_delayed(start, deadline);
+	if (kernel_thread_start_priority(lynx_aoc_delay_thread, NULL, 93, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+		lynx_tlog("lynx aoc: start scheduled, mode %u after %u s\n", mode, mode >= 3 ? 25 : 3);
+	} else {
+		lynx_tlog("lynx aoc: its thread would not start\n");
+	}
 }
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lynx_aoc_init);

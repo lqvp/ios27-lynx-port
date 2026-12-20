@@ -39,21 +39,9 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
+extern void hakios_bt_state_set(int state);
 
-/* drivers/bluetooth/hakios.bthost.c: what a phone's driver gives it (the comments on each are there) */
-struct hakios_bt_platform {
-	const char      *name;
-	int     (*power_on)(void);
-	int     (*function_on)(void);
-	void    (*function_off)(void);
-	int     (*send)(const uint8_t *h4, unsigned length);
-	int     (*receive)(uint8_t *h4, unsigned room, unsigned wait_ms);
-	void    (*wake)(void);
-	int     (*wifi_address)(uint8_t out[6]);
-	bool    wakes;
-};
-extern void hakios_bthost_start(const struct hakios_bt_platform *platform);
-extern void hakios_bthost_publish(const struct hakios_bt_platform *platform);
+#include <sys/board/bt.h>
 
 #define UART_PHYS       0x181B0000ull
 #define UFSTAT          0x18
@@ -470,27 +458,32 @@ lynx_bt_wifi_address(uint8_t out[6])
 	return 0;
 }
 
-static const struct hakios_bt_platform lynx_bt_platform = {
+static const struct board_bt_controller lynx_bt_controller = {
 	.name = "gs201 / lynx / WCN6740",
-	.power_on = lynx_bt_power_on,
-	.function_on = lynx_bt_function_on,
-	.function_off = lynx_bt_function_off,
 	.send = lynx_bt_send,
 	.receive = lynx_bt_receive,
-	.wifi_address = lynx_bt_wifi_address,
-	.wakes = false,
+	.kick = NULL,
 };
 
 static void
 lynx_bt_publish_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	hakios_bthost_publish(&lynx_bt_platform);
+	(void)board_bt_publish();
 }
 
 static void
 lynx_bt_bridge_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	hakios_bthost_start(&lynx_bt_platform);
+	if (lynx_bt_power_on() == 0) {
+		(void)lynx_bt_function_on();
+		if (board_bt_start(&lynx_bt_controller) == 0) {
+			hakios_bt_state_set(2);
+		} else {
+			hakios_bt_state_set(-1);
+		}
+	} else {
+		hakios_bt_state_set(-1);
+	}
 }
 
 /* the registry's service a second into the boot (bluetoothd leaves for good without it), the controller at 20 s */
@@ -504,7 +497,7 @@ lynx_bt_call(thread_call_param_t which, __unused thread_call_param_t p1)
 	}
 }
 
-static void
+void
 lynx_bt_init(void)
 {
 	static thread_call_t publish, start;
@@ -514,8 +507,10 @@ lynx_bt_init(void)
 	if (!PE_parse_boot_argn("lynx_bt", &enabled, sizeof(enabled)) || !enabled) {
 		return;
 	}
+	hakios_bt_state_set(1);
 	uart = ml_io_map(UART_PHYS, 0x1000);
 	if (!uart) {
+		hakios_bt_state_set(-1);
 		return;
 	}
 	publish = thread_call_allocate(lynx_bt_call, NULL);
@@ -526,4 +521,3 @@ lynx_bt_init(void)
 	thread_call_enter_delayed(start, deadline);
 }
 
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lynx_bt_init);

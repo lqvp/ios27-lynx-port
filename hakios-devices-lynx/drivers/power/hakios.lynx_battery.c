@@ -17,7 +17,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include <sys/hakios.input.h>
+#include <sys/board/input.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -226,7 +226,7 @@ start_thread(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 }
 
-static void
+void
 lynx_battery_init(void)
 {
 	uint32_t enabled = 0;
@@ -240,4 +240,3 @@ lynx_battery_init(void)
 	thread_call_enter_delayed(start_call, deadline);
 }
 
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lynx_battery_init);

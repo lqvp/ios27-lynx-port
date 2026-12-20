@@ -33,6 +33,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved here */
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 
@@ -706,8 +707,7 @@ lynx_trusty_start(__unused thread_call_param_t p0, __unused thread_call_param_t 
 	}
 }
 
-__startup_func
-static void
+void
 lynx_trusty_init(void)
 {
 	static thread_call_t start;
@@ -720,4 +720,3 @@ lynx_trusty_init(void)
 	clock_interval_to_deadline(4, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(start, deadline);
 }
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lynx_trusty_init);

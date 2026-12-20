@@ -704,8 +704,7 @@ lynx_amp_start(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 }
 
-__startup_func
-static void
+void
 lynx_amp_init(void)
 {
 	static thread_call_t start;
@@ -732,4 +731,3 @@ lynx_amp_init(void)
 	clock_interval_to_deadline(20, NSEC_PER_SEC, &deadline);       /* after the USB log is up */
 	thread_call_enter_delayed(start, deadline);
 }
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lynx_amp_init);

@@ -44,6 +44,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved here */
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -51,6 +52,8 @@ extern vm_offset_t phystokv(uint64_t pa);       /* pmap_paddr_t to the physical 
 extern void clean_dcache(vm_offset_t addr, unsigned count, int phys);
 extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern int lynx_acpm_dvfs_set_rate(uint32_t domain, uint32_t rate_khz, uint32_t reply[4]);
+extern int lynx_acpm_dvfs_get_rate(uint32_t domain, uint32_t *rate_khz, uint32_t reply[4]);
 
 /*
  * printf alone only fills the kernel message buffer, which the loader collects on an orderly return
@@ -92,7 +95,9 @@ mlog(const char *fmt, ...)
 /* every printf from here on is this driver's own output: send it to the ramoops console too */
 #define printf mlog
 
-#define FW_NAME                 "mali_csffw-r54p3.bin"  /* lynx: what its Android's kbase (r54p3) loads */
+#define FW_ANDROID              "mali_csffw-r54p1.bin"  /* lynx Android r54p1-11eac0's own firmware (mali_fw=1) */
+#define FW_LINUX                "mali_csffw-linux.bin"  /* linux-firmware's CSF firmware (mali_fw=0) */
+static const char *fw_name = FW_ANDROID;
 
 /* the GPU's registers (0x1f000000, 0x480000 in Android's tree) */
 #define GPU_PHYS                0x28000000ULL   /* lynx: /mali@28000000 (gs201's Mali-G710, GPU_ID 0xa8620004) */
@@ -203,10 +208,10 @@ static const uint32_t l2_hash_values[3] = { 0x36db6d, 0x5b6db6, 0x0 };
 #define SLC_PT_MUTATE           0xd004          /* change a partition's size (grow from the zero-size alloc) */
 #define SLC_PT_VERSION          0xd005          /* FVP_PT firmware version; major must match SLC_PT_VERSION_KNOWN */
 #define SLC_PT_VERSION_KNOWN    0x1
-#define SLC_GPU_VPTID           0x28            /* gpu_write_alloc id_size_priority[0] */
-#define SLC_GPU_SIZE_BITS       0xffffffffu     /* gpu_write_alloc id_size_priority[1]: all sizes allowed */
-#define SLC_GPU_PRIORITY        0x0             /* gpu_write_alloc id_size_priority[2] */
-#define SLC_GPU_PBHA            0x5             /* gpu_write_alloc id_size_priority[3], the PBHA to carry in the PTE */
+#define SLC_GPU_VPTID           0x28            /* gpu_g0_p0 id_size_priority[0] */
+#define SLC_GPU_SIZE_BITS       0x1001u         /* lynx gpu_g0_p0 id_size_priority[1] */
+#define SLC_GPU_PRIORITY        0x0             /* gpu_g0_p0 id_size_priority[2] */
+#define SLC_GPU_PBHA            0x5             /* gpu_g0_p0 id_size_priority[3], the PBHA to carry in the PTE */
 
 /* the firmware file (Google's loader: magic, header version 0.3, entries of a type, a size, and words) */
 #define FW_MAGIC                0xc3f13a6eu
@@ -220,12 +225,191 @@ static const uint32_t l2_hash_values[3] = { 0x36db6d, 0x5b6db6, 0x0 };
 #define IF_ZERO                 (1u << 31)
 #define SHARED_IFACE_VA         0x04000000u     /* fixed by the firmware's specification */
 
-/* the PMU (the power domains, read only here) */
-#define PMU_G3D_STATUS          0x18061e04ULL   /* lynx: pd-g3d@18061E00 + 4 */
-#define PMU_EMBEDDED_G3D_STATUS 0x18062004ULL   /* lynx: pd-embedded_g3d@18062000 + 4 (gpu_pmu_status_reg_offset 0x2004) */
+/* the PMU (the power domains; gs201's pmucal tables, drivers/soc/google/cal-if/gs201) */
+#define PMU_BASE                0x18060000ULL
+#define PMU_G3D_CONFIGURATION   0x1e00          /* G3D_CONFIGURATION */
+#define PMU_G3D_STATUS          0x1e04          /* G3D_STATUS */
+#define PMU_EMBEDDED_G3D_CONFIGURATION 0x2000   /* EMBEDDED_G3D_CONFIGURATION */
+#define PMU_EMBEDDED_G3D_STATUS 0x2004          /* EMBEDDED_G3D_STATUS */
 
 static unsigned int steps, step;
 static volatile uint8_t *gpu;
+
+static int
+mali_smc4(uint64_t command, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+#if defined(__arm64__) || defined(__aarch64__)
+	register uint64_t x0 __asm__("x0") = command;
+	register uint64_t x1 __asm__("x1") = a1;
+	register uint64_t x2 __asm__("x2") = a2;
+	register uint64_t x3 __asm__("x3") = a3;
+	register uint64_t x4 __asm__("x4") = 0;
+	register uint64_t x5 __asm__("x5") = 0;
+	register uint64_t x6 __asm__("x6") = 0;
+	register uint64_t x7 __asm__("x7") = 0;
+
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
+	    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	return (int32_t)x0;
+#else
+	(void)command, (void)a1, (void)a2, (void)a3;
+	return -1;
+#endif
+}
+
+
+#define CMU_G3D_PHYS            0x27f00000ULL   /* lynx: cmu_g3d (pd-g3d's cmu_id) */
+#define CMU_TOP_PHYS            0x1e080000ULL
+#define ACPM_DVFS_G3D           5u
+#define ACPM_DVFS_G3DL2         6u
+
+static uint32_t
+cmu_rd(volatile uint8_t *base, uint32_t off)
+{
+	return *(volatile uint32_t *)(base + off);
+}
+
+static void
+cmu_wr(volatile uint8_t *base, uint32_t off, uint32_t value)
+{
+	*(volatile uint32_t *)(base + off) = value;
+}
+
+static void
+cmu_gate_on(volatile uint8_t *base, uint32_t off)
+{
+	cmu_wr(base, off, cmu_rd(base, off) | (3u << 20));       /* manual clock-gate control, clock passed */
+}
+
+static void
+cmu_user_mux_on(volatile uint8_t *base, uint32_t off)
+{
+	uint32_t before = cmu_rd(base, off);
+
+	cmu_wr(base, off, before | (1u << 4));
+	for (int i = 0; i < 1000 && (cmu_rd(base, off) & (1u << 16)); i++) {
+		delay(1);
+	}
+}
+
+static void
+cmu_div_set(volatile uint8_t *base, uint32_t off, uint32_t ratio)
+{
+	cmu_wr(base, off, (cmu_rd(base, off) & ~7u) | ratio);
+	for (int i = 0; i < 1000 && (cmu_rd(base, off) & (1u << 16)); i++) {
+		delay(1);
+	}
+}
+
+/*
+ * Android does not rely on the bootloader for G3D clocks: the CAL clock driver selects the G3D
+ * user muxes, passes the block's clock gates, requests its Q-channels and then asks ACPM for the
+ * G3D/G3DL2 DVFS pair. A cold fastboot boot otherwise powers the GPU with its user muxes still on
+ * OSCCLK and the Q-channels asleep. Use the middle pair of lynx's DVFS table (603 MHz L2,
+ * 400 MHz core), enough for the firmware and the first CSF jobs without running the maximum clocks.
+ */
+static void
+mali_clock_on(void)
+{
+	static const uint16_t local_gates[] = {
+		0x2000, 0x2004, 0x2008, 0x2010, 0x2014, 0x2018, 0x201c, 0x2020,
+		0x2028, 0x202c, 0x2030, 0x2034, 0x2044, 0x2048, 0x204c, 0x2050,
+		0x2054, 0x2058, 0x205c, 0x2060, 0x2064, 0x2068, 0x206c, 0x2070,
+		0x2074, 0x2078,
+	};
+	static const uint16_t local_qch[] = {
+		0x302c, 0x3030, 0x3034, 0x3038, 0x303c, 0x3040, 0x3044, 0x3048,
+		0x304c, 0x3050, 0x3054, 0x3058, 0x305c, 0x3060, 0x3064, 0x3068,
+		0x306c, 0x3070, 0x3074,
+	};
+	static const uint16_t embedded_mux[] = { 0x600, 0x610, 0x620 };
+	static const uint16_t bus_mux[] = { 0x630, 0x640, 0x650 };
+	volatile uint8_t *cmu = (volatile uint8_t *)ml_io_map(CMU_G3D_PHYS, 0x8000);
+	volatile uint8_t *top = (volatile uint8_t *)ml_io_map(CMU_TOP_PHYS, 0x4000);
+	uint32_t reply[4] = { 0, 0, 0, 0 }, rate = 0;
+	unsigned int use = 1;
+	int e_l2, e_core, e;
+
+	PE_parse_boot_argn("mali_clock", &use, sizeof(use));
+	if (!use) {
+		printf("mali: 1: clock bootstrap off (mali_clock=0)\n");
+		return;
+	}
+	if (!cmu || !top) {
+		printf("mali: 1: no CMU mapping: clocks left as they are\n");
+		return;
+	}
+
+	/* Feed the three shared-clock inputs into the G3D block. */
+	cmu_gate_on(top, 0x208c);                    /* CLKCMU_G3D_GLB */
+	cmu_gate_on(top, 0x2090);                    /* CLKCMU_G3D_NOCD */
+	cmu_gate_on(top, 0x2094);                    /* CLKCMU_G3D_SWITCH */
+
+	e_l2 = lynx_acpm_dvfs_set_rate(ACPM_DVFS_G3DL2, 603000u, reply);
+	e_core = lynx_acpm_dvfs_set_rate(ACPM_DVFS_G3D, 400000u, reply);
+	e = lynx_acpm_dvfs_get_rate(ACPM_DVFS_G3DL2, &rate, reply);
+	printf("mali: 1: ACPM G3DL2 603 MHz err %d/%d, readback %u kHz err %d\n", e_l2, e, rate, e);
+	rate = 0;
+	e = lynx_acpm_dvfs_get_rate(ACPM_DVFS_G3D, &rate, reply);
+	printf("mali: 1: ACPM G3D 400 MHz err %d/%d, readback %u kHz err %d\n", e_core, e, rate, e);
+
+	for (unsigned int i = 0; i < sizeof(embedded_mux) / sizeof(embedded_mux[0]); i++) {
+		cmu_user_mux_on(cmu, embedded_mux[i]);
+	}
+	for (unsigned int i = 0; i < sizeof(bus_mux) / sizeof(bus_mux[0]); i++) {
+		cmu_user_mux_on(cmu, bus_mux[i]);
+	}
+	for (unsigned int i = 0; i < sizeof(local_gates) / sizeof(local_gates[0]); i++) {
+		cmu_gate_on(cmu, local_gates[i]);
+	}
+	for (unsigned int i = 0; i < sizeof(local_qch) / sizeof(local_qch[0]); i++) {
+		cmu_wr(cmu, local_qch[i], cmu_rd(cmu, local_qch[i]) | 2);       /* force the clock request where the QCH is manual */
+	}
+	/* VCLK_BLK_G3D's normal/underdrive parameters: NOCP_LH /3, NOCP and TOP undivided. */
+	cmu_div_set(cmu, 0x180c, 2);
+	cmu_div_set(cmu, 0x1808, 0);
+	cmu_div_set(cmu, 0x1814, 0);
+	printf("mali: 1: clocks: mux %x/%x/%x/%x/%x/%x gates gpu %x core %x stacks %x qch gpu %x\n",
+	    cmu_rd(cmu, 0x600), cmu_rd(cmu, 0x610), cmu_rd(cmu, 0x620), cmu_rd(cmu, 0x630), cmu_rd(cmu, 0x640),
+	    cmu_rd(cmu, 0x650), cmu_rd(cmu, 0x2014), cmu_rd(cmu, 0x2018), cmu_rd(cmu, 0x201c), cmu_rd(cmu, 0x3054));
+}
+
+static void
+mali_clock_dump(void)
+{
+	volatile uint8_t *c = (volatile uint8_t *)ml_io_map(CMU_G3D_PHYS, 0x8000);
+	static const uint16_t one[] = {
+		0x0004, 0x0008, 0x0100, 0x0104, 0x0108, 0x010c, 0x0110, 0x0120, 0x0124, 0x0128, 0x012c, 0x0130,
+		0x0610, 0x0614, 0x0620, 0x0624, 0x1000, 0x1004, 0x1008, 0x1800, 0x1804, 0x1808, 0x180c, 0x1810, 0x1814,
+	};
+
+	if (c == NULL) {
+		printf("mali: 1: no CMU_G3D mapping\n");
+		return;
+	}
+	for (unsigned int i = 0; i < sizeof(one) / sizeof(one[0]); i++) {
+		printf("mali: 1: cmu[0x%x] = 0x%08x\n", one[i], *(volatile uint32_t *)(c + one[i]));
+	}
+	for (unsigned int off = 0x2000; off < 0x2080; off += 4) {
+		printf("mali: 1: cmu[0x%x] = 0x%08x\n", off, *(volatile uint32_t *)(c + off));
+	}
+}
+
+/* exynos-pd_el3's exynos_pd_tz_restore(pd-g3d's need_smc): wake the runtime PM TZPC group for 0x27f10204. */
+static int
+mali_tz_restore_smc(void)
+{
+	return mali_smc4(0x82000410ULL, 1, 0x27f10204ULL, 2);
+}
+
+/* gs201's Mali power-on asks the secure world to enter protected mode (mali_kbase's gpu_pm_power_on_top_nolock:
+ * SMC_PROTECTION_SET 0x82002010, args 0, 12, 1; 12 is the GPU's protection index). */
+static int
+mali_protection_smc(uint64_t on)
+{
+	return mali_smc4(0x82002010ULL, 0, 12, on);
+}
+
 
 static uint32_t
 rd(uint32_t off)
@@ -514,7 +698,7 @@ kernel_address(uint64_t va)
 #define CS_FAULT                0x80
 #define CS_FATAL                0x84
 #define CS_STATE_START          1
-#define CS_REQ_IDLE_BITS        ((1u << 8) | (1u << 10) | (1u << 12))
+#define CS_REQ_IDLE_BITS        ((1u << 4) | (1u << 8) | (1u << 10))    /* EXTRACT_EVENT | IDLE_SYNC_WAIT | IDLE_EMPTY (panthor_fw.h) */
 /* the queue's user pages: input (CS_INSERT, CS_EXTRACT_INIT), output (CS_EXTRACT, CS_ACTIVE) */
 #define CS_INSERT               0x00
 #define CS_EXTRACT              0x00
@@ -817,12 +1001,12 @@ static bool
 load_firmware(void)
 {
 	uint64_t size = 0;
-	const uint8_t *fw = hakios_image_file("fw", FW_NAME, &size, NULL);
+	const uint8_t *fw = hakios_image_file("fw", fw_name, &size, NULL);
 	uint32_t magic, end, hash;
 
 	if (fw == NULL) {
 		printf("mali: %u: no fw/%s in the small image: put the phone's /vendor/firmware/%s into fw-gpu/ and build the "
-		    "user space again\n", step, FW_NAME, FW_NAME);
+		    "user space again\n", step, fw_name, fw_name);
 		return false;
 	}
 	if (size < 0x14) {
@@ -831,7 +1015,7 @@ load_firmware(void)
 	memcpy(&magic, fw, 4);
 	memcpy(&hash, fw + 8, 4);
 	memcpy(&end, fw + 0x10, 4);
-	printf("mali: %u: fw/%s: %llu bytes, magic 0x%08x, header %u.%u, hash 0x%08x, entries to 0x%x\n", step, FW_NAME,
+	printf("mali: %u: fw/%s: %llu bytes, magic 0x%08x, header %u.%u, hash 0x%08x, entries to 0x%x\n", step, fw_name,
 	    size, magic, fw[5], fw[4], hash, end);
 	if (magic != FW_MAGIC || fw[5] != 0 || fw[4] != 3 || end > size) {
 		printf("mali: %u: not a firmware image this driver reads\n", step);
@@ -1504,8 +1688,7 @@ static bool kept;
 /* the GPU's SLC partition's PBHA, already shifted into the page descriptor's [62:59]; 0 unless gpu_slc=1 enabled it */
 static uint64_t slc_pbha;
 
-/* lynx: no ACPM client in this kernel yet, so no SLC partition (gpu_slc stays off) */
-static int lynx_acpm_xfer(__unused unsigned channel, __unused uint32_t cmd[4]) { return -1; }
+extern int lynx_acpm_xfer(uint32_t channel, uint32_t cmd[4]);
 
 /*
  * Enable the GPU's SLC partition over ACPM (gpu_slc=1) and, on success, publish its PBHA so cached application pages are
@@ -2020,7 +2203,7 @@ lynx_mali_heap_new(int vm, uint32_t chunk_size, uint32_t initial, uint32_t max_c
 	heaps[h].vm = (unsigned int)vm;
 	heaps[h].chunk_size = chunk_size;
 	heaps[h].max_chunks = max_chunks < MAX_HEAP_CHUNKS ? max_chunks : MAX_HEAP_CHUNKS;
-	heaps[h].ctx = vm_kernel_region((unsigned int)vm, GPU_PAGE, &heaps[h].ctx_va, false);
+	heaps[h].ctx = vm_kernel_region_attr((unsigned int)vm, GPU_PAGE, &heaps[h].ctx_va, false, true);
 	if (heaps[h].ctx == 0) {
 		lynx_mali_heap_free(h);
 		return -1;
@@ -2030,7 +2213,7 @@ lynx_mali_heap_new(int vm, uint32_t chunk_size, uint32_t initial, uint32_t max_c
 
 		/* each chunk at an address that is a multiple of its size, as panthor's allocator gives large ones */
 		vms[vm].kernel_next = (vms[vm].kernel_next + chunk_size - 1) & ~(uint64_t)(chunk_size - 1);
-		heaps[h].chunk[i] = vm_kernel_region((unsigned int)vm, chunk_size, &heaps[h].chunk_va[i], false);
+		heaps[h].chunk[i] = vm_kernel_region_attr((unsigned int)vm, chunk_size, &heaps[h].chunk_va[i], false, true);
 		if (heaps[h].chunk[i] == 0) {
 			lynx_mali_heap_free(h);
 			return -1;
@@ -2155,16 +2338,26 @@ slot_start(unsigned int s, unsigned int g)
 		*mq->seqno = mq->submitted;
 		to_gpu((void *)mq->seqno, 8);
 		mq->seen = mq->submitted;
+		/* panthor starts a ring empty: no resource prologue. A REQ_RESOURCE(compute|fragment|tiler|idvs)
+		 * in every queue made each of a group's three queues ask for the group's whole endpoint set;
+		 * queue 0 won it and queue 1 then waited for resources forever before its first call. The
+		 * queue's own command stream carries whatever resource requests it needs, and its heap context
+		 * survives suspension in the queue state (mali_ringpre=1 restores the old diagnostic prologue). */
+		unsigned int ringpre = 0;
+
+		PE_parse_boot_argn("mali_ringpre", &ringpre, sizeof(ringpre));
 		bzero((void *)mq->ring, mq->ring_size);
-		r[0] = 34ULL << 56 | 0xf;
-		for (int h = 0; h < MAX_HEAPS; h++) {
-			if (heaps[h].used && heaps[h].vm == grp->vm) {
-				r[1] = 1ULL << 56 | 0ULL << 48 | (heaps[h].ctx_va & 0xffffffffffffULL);     /* MOVE48 r0 <- context */
-				r[2] = 48ULL << 56;                                                      /* HEAP_SET */
-				break;
+		if (ringpre) {
+			r[0] = 34ULL << 56 | 0xf;
+			for (int h = 0; h < MAX_HEAPS; h++) {
+				if (heaps[h].used && heaps[h].vm == grp->vm) {
+					r[1] = 1ULL << 56 | 0ULL << 48 | (heaps[h].ctx_va & 0xffffffffffffULL);     /* MOVE48 r0 <- context */
+					r[2] = 48ULL << 56;                                                      /* HEAP_SET */
+					break;
+				}
 			}
 		}
-		mq->insert = 64;
+		mq->insert = ringpre ? 64 : 0;
 		to_gpu((void *)mq->ring, mq->ring_size);
 		mq->user_in = (volatile uint32_t *)slots[s].user[q];
 		mq->user_out = (volatile uint32_t *)(slots[s].user[q] + GPU_PAGE);
@@ -2211,13 +2404,18 @@ slot_start(unsigned int s, unsigned int g)
 	gin[CSG_SUSPEND_BUF_LO / 4] = slots[s].suspend_va;
 	gin[CSG_SUSPEND_BUF_HI / 4] = 0;
 	gin[CSG_ACK_IRQ_MASK / 4] = 0xffffffff;
-	gin[CSG_REQ / 4] = (gin[CSG_REQ / 4] & ~7u) | CSG_STATE_START;
+	/* panthor applies a new group's endpoint_req once, when the group starts: CSG_ENDPOINT_CONFIG
+	 * is an event bit inverted from the firmware's ACK, not a level. It is not retoggled for
+	 * every job; the firmware keeps the group's endpoint requirements while it lends endpoints
+	 * out during idle periods. */
+	gin[CSG_REQ / 4] = (gin[CSG_REQ / 4] & ~(7u | CSG_REQ_EP_CFG)) | CSG_STATE_START |
+	    ((gout[CSG_ACK / 4] ^ CSG_REQ_EP_CFG) & CSG_REQ_EP_CFG);
 	to_gpu(gin, 128);
 	from_gpu(glb_out, 64);
 	glb_in[GLB_DB_REQ / 4] = glb_out[GLB_DB_ACK / 4] ^ (1u << s);
 	to_gpu(glb_in, 64);
 	ring_doorbell(0);
-	if (!acked(&gin[CSG_REQ / 4], &gout[CSG_ACK / 4], 7, 200)) {
+	if (!acked(&gin[CSG_REQ / 4], &gout[CSG_ACK / 4], 7 | CSG_REQ_EP_CFG, 200)) {
 		printf("mali: group %u did not start in slot %u (CSG_REQ 0x%x, ACK 0x%x)\n", g, s, gin[CSG_REQ / 4],
 		    gout[CSG_ACK / 4]);
 		faults("a group's start");
@@ -2358,8 +2556,8 @@ lynx_mali_group_new(int vm, unsigned int nqueues, const uint32_t *ring_sizes, ui
 		if (size < 0x1000 || size > 0x100000 || (size & (size - 1))) {
 			size = 0;
 		} else {
-			mq->ring = vm_kernel_region((unsigned)vm, size, &mq->ring_va, false);
-			mq->seqno = (volatile uint64_t *)vm_kernel_region((unsigned)vm, GPU_PAGE, &mq->seqno_va, false);
+			mq->ring = vm_kernel_region_attr((unsigned)vm, size, &mq->ring_va, false, true);
+			mq->seqno = (volatile uint64_t *)vm_kernel_region_attr((unsigned)vm, GPU_PAGE, &mq->seqno_va, false, true);
 		}
 		if (size == 0 || mq->ring == 0 || mq->seqno == NULL) {
 			/* what was made so far given back */
@@ -2486,9 +2684,9 @@ mali_ack_events(unsigned int g)
  */
 static void mmu_faults(void);
 static void tiler_oom(void);
-uint64_t lynx_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size);
+uint64_t lynx_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size, uint32_t latest_flush);
 uint64_t
-lynx_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size)
+lynx_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size, uint32_t latest_flush)
 {
 	struct mali_queue *mq;
 	volatile uint32_t *gin, *gout;
@@ -2538,16 +2736,23 @@ lynx_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size)
 			cmd[n++] = 21ULL << 56 | 94ULL << 48 | 92ULL << 40 | 0x1ULL << 16;
 		}
 	}
+	/* panthor's submission frame (panthor_sched.c's queue_run_job): clean and invalidate the GPU's caches
+	 * before the call, or the command-stream fetcher can keep the line it prefetchread as zeroes; then the
+	 * called stream, then the sequence number after every scoreboard. The flush ID register pair is r92/r93
+	 * and the value pair r94/r95 (the four kernel registers panvk leaves unused). */
+	cmd[n++] = 2ULL << 56 | 94ULL << 48 | latest_flush;                     /* MOVE32 r94 <- cs.latest_flush */
+	cmd[n++] = 36ULL << 56 | 0ULL << 48 | 94ULL << 40 | 0x233;              /* FLUSH_CACHE2 clean+inv all, signal 0 */
 	cmd[n++] = 1ULL << 56 | 92ULL << 48 | (stream & 0xffffffffffffULL);     /* MOVE48 r92:r93 <- the stream */
 	cmd[n++] = 2ULL << 56 | 94ULL << 48 | size;                             /* MOVE32 r94 <- its length */
+	cmd[n++] = 3ULL << 56 | 1ULL << 16;                                     /* WAIT on scoreboard 0: the cache flush */
 	cmd[n++] = 32ULL << 56 | 92ULL << 40 | 94ULL << 32;                     /* CALL [r92], r94 */
-	cmd[n++] = 3ULL << 56 | 0xffULL << 16;                                  /* WAIT on every scoreboard (v10: eight) */
 	cmd[n++] = 1ULL << 56 | 92ULL << 48 | mq->seqno_va;                     /* MOVE48 r92 <- the sequence page */
 	cmd[n++] = 1ULL << 56 | 94ULL << 48 | 1;                                /* MOVE48 r94:r95 <- 1 */
-	/* SYNC_ADD64 [r92] += r94, scope CSG: the firmware's sync update event, the JOB interrupt (mali_irq) -- the
-	 * page counts the submissions done, seeded with the count at the group's start */
-	cmd[n++] = 51ULL << 56 | 92ULL << 40 | 94ULL << 32 | 2ULL << 1;
-	cmd[n++] = 0;                                                           /* NOP */
+	cmd[n++] = 3ULL << 56 | 0xffULL << 16;                                  /* WAIT on every scoreboard (v10: eight) */
+	/* SYNC_ADD64 [r92] += r94, errors propagated, panthor's sync update event, the JOB interrupt (mali_irq) --
+	 * the page counts the submissions done, seeded with the count at the group's start */
+	cmd[n++] = 51ULL << 56 | 92ULL << 40 | 94ULL << 32 | 1ULL;
+	cmd[n++] = 47ULL << 56;                                                 /* ERROR_BARRIER */
 	while ((mq->insert + n * 8) & 63) {
 		cmd[n++] = 0;                   /* NOPs to the end of the line: each submission in whole lines of the ring */
 	}
@@ -2567,14 +2772,15 @@ lynx_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size)
 		}
 	}
 	mq->insert += n * 8;
+	((volatile uint64_t *)mq->user_in)[1] = *(volatile uint64_t *)mq->user_out;      /* input extract = output extract */
 	*(volatile uint64_t *)mq->user_in = mq->insert;
 	to_gpu(mq->user_in, 16);
-	/* the wake (step 9): caches, the group's idle event acked and its endpoints asked for again, the doorbells */
+	/* the wake: caches, the group's idle event acked, the doorbells. Endpoint configuration was
+	 * evented once in slot_start; panthor does not retoggle it for ordinary submissions. */
 	flush_gpu();
 	group_blocks(s, &gin, &gout, &gc);
 	from_gpu(gout, 64);
 	gin[CSG_REQ / 4] = (gin[CSG_REQ / 4] & ~CSG_REQ_IDLE) | (gout[CSG_ACK / 4] & CSG_REQ_IDLE);
-	gin[CSG_REQ / 4] = (gin[CSG_REQ / 4] & ~CSG_REQ_EP_CFG) | ((gout[CSG_ACK / 4] ^ CSG_REQ_EP_CFG) & CSG_REQ_EP_CFG);
 	gin[CSG_IRQ_ACK / 4] = gout[CSG_IRQ_REQ / 4];
 	gin[CSG_DB_REQ / 4] = (gin[CSG_DB_REQ / 4] & ~(1u << q)) | ((gout[CSG_DB_ACK / 4] ^ (1u << q)) & (1u << q));
 	to_gpu(gin, 64);
@@ -2625,7 +2831,7 @@ heap_grow(unsigned int vm, uint64_t ctx_va)
 			return 0;
 		}
 		vms[vm].kernel_next = (vms[vm].kernel_next + size - 1) & ~(uint64_t)(size - 1);
-		heaps[h].chunk[i] = vm_kernel_region(vm, size, &heaps[h].chunk_va[i], false);
+		heaps[h].chunk[i] = vm_kernel_region_attr(vm, size, &heaps[h].chunk_va[i], false, true);
 		if (heaps[h].chunk[i] == 0) {
 			printf("mali: tiler heap %d: no memory for chunk %u\n", h, i);
 			return 0;
@@ -2838,6 +3044,17 @@ lynx_mali_lost(int g, unsigned int q, uint64_t seqno)
 		}
 	}
 	return false;
+}
+
+/* the sequence number of the newest stream put into the queue, whether the GPU has reached it or not */
+uint64_t lynx_mali_submitted(int g, unsigned int q);
+uint64_t
+lynx_mali_submitted(int g, unsigned int q)
+{
+	if (g < 0 || g >= MAX_GROUPS || !groups[g].used || q >= groups[g].queues) {
+		return 0;
+	}
+	return groups[g].q[q].submitted;
 }
 
 /* the last sequence number the queue reached (what the GPU wrote is read after its caches are flushed) */
@@ -3069,17 +3286,66 @@ stop(void)
 static void
 mali_run(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
-	volatile uint32_t *pmu_g3d = (volatile uint32_t *)ml_io_map(PMU_G3D_STATUS & ~0xfffULL, 0x1000);
+	volatile uint8_t *pmu = (volatile uint8_t *)ml_io_map(PMU_BASE, 0x3000);
 	bool started = false;
 
 	if (!announce(1, "reading the power domains and the GPU")) {
 		return;
 	}
-	printf("mali: 1: PMU: G3D status 0x%x, embedded G3D status 0x%x\n", pmu_g3d[(PMU_G3D_STATUS & 0xfff) / 4],
-	    pmu_g3d[(PMU_EMBEDDED_G3D_STATUS & 0xfff) / 4]);
-	if (!(pmu_g3d[(PMU_G3D_STATUS & 0xfff) / 4] & 1) || !(pmu_g3d[(PMU_EMBEDDED_G3D_STATUS & 0xfff) / 4] & 1)) {
-		printf("mali: 1: the GPU's power is off (the bootloader left it on so far): not reading it\n");
-		return;
+#define pmu_rd(off)             (*(volatile uint32_t *)(pmu + (off)))
+#define pmu_wr(off, value)      (*(volatile uint32_t *)(pmu + (off)) = (value))
+	printf("mali: 1: PMU: G3D status 0x%x, embedded G3D status 0x%x\n", pmu_rd(PMU_G3D_STATUS),
+	    pmu_rd(PMU_EMBEDDED_G3D_STATUS));
+	if (!(pmu_rd(PMU_G3D_STATUS) & 1) || !(pmu_rd(PMU_EMBEDDED_G3D_STATUS) & 1)) {
+		unsigned int power = 1;
+
+		PE_parse_boot_argn("mali_power", &power, sizeof(power));
+		if (!power) {
+			printf("mali: 1: the GPU's power is off and mali_power=0: not reading it\n");
+			return;
+		}
+		/* pmucal's g3d_on and embedded_g3d_on: configuration bit 0, then wait for status bit 0 */
+		if (!(pmu_rd(PMU_G3D_STATUS) & 1)) {
+			pmu_wr(PMU_G3D_CONFIGURATION, pmu_rd(PMU_G3D_CONFIGURATION) | 1);
+		}
+		for (int t = 0; t < 1000 && !(pmu_rd(PMU_G3D_STATUS) & 1); t++) {
+			delay(1000);
+		}
+		if ((pmu_rd(PMU_G3D_STATUS) & 1)) {
+			printf("mali: 1: TZPC restore smc(0x82000410, 1, 0x27f10204, 2): %d\n", mali_tz_restore_smc());
+		}
+		if (!(pmu_rd(PMU_EMBEDDED_G3D_STATUS) & 1)) {
+			pmu_wr(PMU_EMBEDDED_G3D_CONFIGURATION, pmu_rd(PMU_EMBEDDED_G3D_CONFIGURATION) | 1);
+		}
+		for (int t = 0; t < 1000 && !(pmu_rd(PMU_EMBEDDED_G3D_STATUS) & 1); t++) {
+			delay(1000);
+		}
+		printf("mali: 1: power on asked: G3D status 0x%x, embedded G3D status 0x%x\n", pmu_rd(PMU_G3D_STATUS),
+		    pmu_rd(PMU_EMBEDDED_G3D_STATUS));
+		if (!(pmu_rd(PMU_G3D_STATUS) & 1) || !(pmu_rd(PMU_EMBEDDED_G3D_STATUS) & 1)) {
+			printf("mali: 1: the GPU's power did not come on: not reading it\n");
+			return;
+		}
+	}
+
+	mali_clock_on();
+	{
+		unsigned int clkdump = 0;       /* diagnostic only: some CMU reads can abort on production silicon */
+
+		PE_parse_boot_argn("mali_clkdump", &clkdump, sizeof(clkdump));
+		if (clkdump) {
+			mali_clock_dump();
+		}
+	}
+	{
+		unsigned int protect = 1;
+		int protection;
+
+		PE_parse_boot_argn("mali_protect", &protect, sizeof(protect));
+		if (protect) {
+			protection = mali_protection_smc(1);
+			printf("mali: 1: protected mode smc(0x82002010, 0, 12, 1): %d\n", protection);
+		}
 	}
 	gpu = (volatile uint8_t *)ml_io_map(GPU_PHYS, GPU_SIZE);
 	printf("mali: 1: GPU_ID 0x%08x (arch %u.%u, rev %u, product %u, r%up%u), L2_FEATURES 0x%08x, CORE_FEATURES 0x%x, "
@@ -3274,17 +3540,27 @@ mali_runner(__unused void *parameter, __unused wait_result_t result)
 	mali_run(NULL, NULL);
 }
 
-static void
+void
 lynx_mali_init(void)
 {
 	uint32_t delay_s = 8;
 	uint32_t keep = 0;
 
-	mali_oops = ml_io_map(OOPS_PHYS, 0x41000);
+	unsigned int oops = 0;
+
+	mali_oops = 0;
 	PE_parse_boot_argn("mali", &steps, sizeof(steps));
 	PE_parse_boot_argn("mali_keep", &keep, sizeof(keep));
 	PE_parse_boot_argn("mali_delay", &delay_s, sizeof(delay_s));
-	mlog("mali: driver loaded, boot-arg mali=%u, mali_keep=%u, delay=%u s\n", steps, keep, delay_s);
+	unsigned int fwsel = 1;
+
+	PE_parse_boot_argn("mali_oops", &oops, sizeof(oops));
+	PE_parse_boot_argn("mali_fw", &fwsel, sizeof(fwsel));
+	fw_name = fwsel == 0 ? FW_LINUX : FW_ANDROID;
+	mlog("mali: driver loaded, boot-arg mali=%u, mali_keep=%u, delay=%u s, fw=%s\n", steps, keep, delay_s, fw_name);
+	if (oops) {
+		mali_oops = ml_io_map(OOPS_PHYS, 0x41000);
+	}
 
 	if (steps == 0 && keep == 0) {
 		return;
@@ -3302,4 +3578,3 @@ lynx_mali_init(void)
 		thread_deallocate(thread);
 	}
 }
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lynx_mali_init);
