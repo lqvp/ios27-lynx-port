@@ -587,6 +587,10 @@ mclk_on(const struct mclk_info *m)
 	lynx_tlog("lynx_cam: mclk mode %u mux 0x%x div 0x%x gate 0x%x->0x%x qch 0x%x->0x%x pincon 0x%x dbgmux 0x%x dbgdiv 0x%x\n", mclk_variant,
 	    rd(cmu + m->mux), rd(cmu + m->div), gate_before, rd(cmu + m->gate), qch_before, rd(cmu + m->qch), rd(pins + m->bank),
 	    rd(cmu + m->mux + 0x4000), rd(cmu + m->div + 0x4000));
+	/* The experiment builds accidentally added ~100 ms here, and in those builds
+	 * the sensor streamed; the clean build with no delay does not. The clock
+	 * chain apparently needs a long settle before the sensor powers up. */
+	delay_for_interval(200, NSEC_PER_MSEC);
 }
 
 /* The stock dtbo power-up sequence for the imx787 switches the pin to its mclk
@@ -605,7 +609,7 @@ mclk_pinmux_on(const struct mclk_info *m)
 	/* Clock presence test: flip the pad to gpio input briefly and count DAT
 	 * transitions over a fixed sample loop. Any toggling means the clock
 	 * reaches the pad; a flat line means it never leaves the CMU. */
-	if (m == &mclk_main) {
+	if (0 && m == &mclk_main) {
 		uint32_t save = rd(pins + m->bank);
 		/* fn2 stays: the clock only drives the pad in function mode, so input
 		 * mode sampling measured a floating pad. The exynos DAT register reads
@@ -1548,7 +1552,13 @@ cam_phy_on(vm_offset_t phy, vm_offset_t sysreg, vm_offset_t pmu, unsigned int la
 	    set.nops, rate, le32p(row - 4));
 
 	/* PMU PHY_CTRL bit 0 set bypasses isolation; the paired slaves then come out of reset. */
-	lynx_tlog("lynx_camcap: PHY isolation SMC err %d\n", cam_pmu_set_atomic(PMU_PHY_CTRL_DCPHY, 0));
+	int32_t iso_off = 0;
+	(void)PE_parse_boot_argn("cam_isooff", &iso_off, sizeof(iso_off));
+	if (iso_off) {
+		lynx_tlog("lynx_camcap: PHY isolation CLEAR SMC err %d\n", cam_pmu_clr_atomic(PMU_PHY_CTRL_DCPHY, 0));
+	} else {
+		lynx_tlog("lynx_camcap: PHY isolation SMC err %d\n", cam_pmu_set_atomic(PMU_PHY_CTRL_DCPHY, 0));
+	}
 	lynx_tlog("lynx_camcap: PHY isolation write done, pmu 0x%x\n", rd(pmu + PMU_PHY_CTRL_DCPHY));
 	rmw(sysreg + 0x500, 0, reset_mask);
 	lynx_tlog("lynx_camcap: PHY reset write done, sysreg 0x%x\n", rd(sysreg + 0x500));
@@ -2082,18 +2092,9 @@ cam_capture_front(void)
 	/* 0x0808 is the IMX CSI transmitter enable that the extracted OSCS table
 	 * omits: on stock it reads back 1 during streaming while we never wrote it.
 	 * Without it the sensor accepts the mode table but never drives the lanes. */
-	if (!hsi2c_write16v8(SENSOR_ADDR, 0x0808, 1)) {
-		lynx_tlog("lynx_camcap: CSI output enable write failed\n");
-	}
-	/* The stock-vs-ours register dump diff leaves exactly two differences:
-	 * 0x4000 reads 1 on stock and 0 for us (never written), and 0x3100 reads
-	 * 5 vs our table's 4. Write both before streaming. */
-	if (!hsi2c_write16v8(SENSOR_ADDR, 0x4000, 1)) {
-		lynx_tlog("lynx_camcap: 0x4000 write failed\n");
-	}
-	if (!hsi2c_write16v8(SENSOR_ADDR, 0x3100, 5)) {
-		lynx_tlog("lynx_camcap: 0x3100 write failed\n");
-	}
+	/* Stock never writes 0x0808/0x4000/0x3100 and reads all of them as 0 while
+	 * streaming; the early OSCS-theory writes here were wrong and actively
+	 * diverged from the capture. */
 	if (bootarg_cam_pattern) {
 		(void)hsi2c_write16v8(SENSOR_ADDR, 0x0601, 1);      /* solid test pattern */
 	}
@@ -2125,6 +2126,15 @@ cam_capture_front(void)
 	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0341, 0x38);
 	(void)hsi2c_write16v8(SENSOR_ADDR, 0x3100, 0);
 	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 0);
+	/* Re-program the phy lanes and restart the link AFTER streaming has begun,
+	 * in case the dphy deskew/calibration needs the live clock lane. Cheap
+	 * experiment: the registers are write-only state, so this is idempotent. */
+	if (1) {
+		cam_phy_lane_stock(phy + 0x1c00);
+		cam_phy_lane_stock(phy + 0x1d00);
+		cam_phy_lane_stock(phy + 0x1e00);
+		lynx_tlog("lynx_camcap: phy lanes re-programmed after stream-on\n");
+	}
 	{
 		uint8_t stream = 0;
 		bool stream_ok = hsi2c_read16v8(SENSOR_ADDR, 0x0100, &stream, 1);
@@ -2208,6 +2218,19 @@ cam_capture_front(void)
 		}
 		lynx_tlog("lynx_camcap: FC-RATE history %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x (400ms steps)\n",
 		    hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7], hist[8], hist[9]);
+	{
+		static const uint16_t bigregs[] = {
+		    0x0300,0x0301,0x0302,0x0303,0x0304,0x0305,0x0306,0x0307,0x0308,0x0309,0x030a,0x030b,0x030c,0x030d,0x030e,0x030f,
+		    0x0310,0x0400,0x0401,0x0402,0x0403,0x0404,0x0405,0x0406,0x0407,0x0408,0x0409,0x040a,0x040b,0x040c,0x040d,0x040e,0x040f,
+		    0x0100,0x0104,0x0808,0x3093,0x4009,0x4319,0x0111,0x0114,0x3004,0x3100,0x0138,0x0601 };
+		uint8_t bv[sizeof(bigregs)/sizeof(bigregs[0])] = { 0 };
+		for (unsigned bi = 0; bi < sizeof(bigregs)/sizeof(bigregs[0]); bi++)
+			(void)hsi2c_read16v8(SENSOR_ADDR, bigregs[bi], bv + bi, 1);
+		lynx_tlog("lynx_camcap: BIGDUMP %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+		    bv[0],bv[1],bv[2],bv[3],bv[4],bv[5],bv[6],bv[7],bv[8],bv[9],bv[10],bv[11],bv[12],bv[13],bv[14],bv[15],
+		    bv[16],bv[17],bv[18],bv[19],bv[20],bv[21],bv[22],bv[23],bv[24],bv[25],bv[26],bv[27],bv[28],bv[29],bv[30],bv[31],
+		    bv[32],bv[33],bv[34],bv[35],bv[36],bv[37],bv[38],bv[39],bv[40],bv[41],bv[42],bv[43]);
+	}
 	}
 lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
 		    stream_ok ? "" : "unread ", stream, gpio_alive ? ((rd(gpio_alive + 0x24) >> 6) & 1) : 9,
@@ -2327,12 +2350,48 @@ lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/
 		lynx_tlog("lynx_camcap: sysreg rb: 408 %x 40c %x 410 %x 414 %x 430 %x 488 %x 500 %x\n",
 		    rd(sysreg + 0x408), rd(sysreg + 0x40c), rd(sysreg + 0x410), rd(sysreg + 0x414),
 		    rd(sysreg + 0x430), rd(sysreg + 0x488), rd(sysreg + 0x500));
+	{
+		/* Rate probe: walk mux/div configs, measure the sensor frame rate and
+		 * whether the phy/link sees anything for each. Non-destructive: the
+		 * original config is restored at the end. */
+		uint32_t save_mux = rd(cmu + cam_s->mclk->mux);
+		uint32_t save_div = rd(cmu + cam_s->mclk->div);
+		static const struct { uint32_t mux, div; } probe[] = {
+			{ 0, 0 },   /* oscclk direct /1: 24.576 MHz (current config) */
+			{ 0, 1 },   /* oscclk /2: 12.288 MHz */
+			{ 3, 15 },  /* shared2/2 /16 */
+			{ 3, 7 },   /* shared2/2 /8 */
+			{ 3, 0 },   /* shared2/2 undivided */
+			{ 6, 0 },   /* oscclk pad direct */
+		};
+		for (unsigned pi = 0; pi < sizeof(probe)/sizeof(probe[0]); pi++) {
+			uint8_t fa = 0, fb = 0;
+			rmw(cmu + cam_s->mclk->mux, 7u, probe[pi].mux);
+			rmw(cmu + cam_s->mclk->div, 0x1fu, probe[pi].div);
+			delay_for_interval(300, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &fa, 1);
+			delay_for_interval(400, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &fb, 1);
+			lynx_tlog("lynx_camcap: RATEPROBE mux%u div%u fc %02x/%02x linkfrmcnt %x lanes %x/%x/%x src %x\n",
+			    probe[pi].mux, probe[pi].div, fa, fb, rd(link + 0x500),
+			    rd(phy + 0x1c50), rd(phy + 0x1d50), rd(phy + 0x1e50), rd(link + 0x14));
+		}
+		wr(cmu + cam_s->mclk->mux, save_mux);
+		wr(cmu + cam_s->mclk->div, save_div);
+	}
 		lynx_tlog("lynx_camcap: phy write-readback: c00 %x c04 %x c08 %x c34 %x c64 %x bias0 %x bias8 %x\n",
 		    rd(phy + 0x1c00), rd(phy + 0x1c04), rd(phy + 0x1c08), rd(phy + 0x1c34), rd(phy + 0x1c64),
 		    rd(phy + 0x1000), rd(phy + 0x1008));
 		(void)q1;
 	}
 	for (int round = 0; round < 6; round++) {
+		/* Stock re-commits exposure every frame; replicate the cadence in case
+		 * the sensor output pipeline depends on it. */
+		(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 1);
+		(void)hsi2c_write16v8(SENSOR_ADDR, 0x0202, 2);
+		(void)hsi2c_write16v8(SENSOR_ADDR, 0x0203, 0xe4);
+		(void)hsi2c_write16v8(SENSOR_ADDR, 0x3100, 0);
+		(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 0);
 		delay_for_interval(100, NSEC_PER_MSEC);
 		lynx_tlog("lynx_camcap: poll%d: link src0/1 0x%x/0x%x fs/fe 0x%x/0x%x frmcnt 0x%x/%x/%x/%x lastpkt 0x%x; wdma src 0x%x ctrl 0x%x; dbg v/h 0x%x/0x%x; nz %u\n",
 		    round, rd(link + 0x14), rd(link + 0x1c), rd(link + 0x24), rd(link + 0x2c),
