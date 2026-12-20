@@ -91,6 +91,20 @@ Notes:
   attached to the phone — `scp` truncated a transfer once and the failure
   mode was silent corruption.
 
+### The root filesystem images (honest limitation)
+
+`root26-fwcur.apfs` (the small md0 ramdisk) and `system27-metal*.apfs` (the
+big system image transferred to RAM) contain Apple-proprietary content
+extracted from the iOS 27.3 IPSW, so they cannot be committed anywhere.
+Rebuilding them needs: the IPSW (Apple's servers / ipsw.me), the
+`darwin-renoir` and `darwin26` working trees, and the scripts in
+`hakios-xnu-kernel/darwin/userland/` (`root26.sh`, `mesa26e.sh`, `inj26.sh`).
+This userspace assembly is the least self-contained part of the project —
+the kernel/loader/image tooling in this repo is fully reproducible, the
+userspace images are reproducible only with those inputs. For continuing
+the camera/kernel work specifically, the existing images on the original
+build machine can be reused as-is.
+
 ## 2.5 Boot-args reference (hard-won — do not guess these)
 
 The kernel drivers key off these boot-args. Getting them wrong silently
