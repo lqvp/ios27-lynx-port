@@ -589,7 +589,7 @@ void lynxld_returned(uint64_t log_pa, uint64_t log_len, uint64_t reason, uint64_
     log_hex("lr", lr); log_hex("sp", sp); log_hex("log_pa", log_pa); log_hex("log_len", log_len);
     log_flush();
     if (log_pa >= PHYS_BASE && log_pa < PHYS_BASE + WIN_SIZE && log_len) {
-        if (log_len > 0x30000) log_len = 0x30000;
+        if (log_len > 0x180000) log_len = 0x180000;
         dcache_civac(log_pa, log_pa + log_len);
         log_str("== KERNEL LOG ==\n");
         const volatile char *k = (const volatile char *)(uintptr_t)log_pa;
@@ -601,7 +601,7 @@ void lynxld_returned(uint64_t log_pa, uint64_t log_len, uint64_t reason, uint64_
     wr32(WDT0, wdt_saved[0]); wr32(WDT1, wdt_saved[1]); pet(); lastpet = ticks();
     if (usb_up()) { log_str("usb after return failed\n"); log_flush(); return; }
     char h[64] = "KLOG 0000000000000000\r\n";
-    if (log_len > 0x30000) log_len = 0x30000;
+    if (log_len > 0x180000) log_len = 0x180000;
     put_u64(h + 5, (log_pa >= PHYS_BASE && log_pa < PHYS_BASE + WIN_SIZE) ? log_len : 0);
     send(h, 23);
     if (log_pa >= PHYS_BASE && log_pa < PHYS_BASE + WIN_SIZE) {
@@ -651,5 +651,16 @@ void lynxld_returned(uint64_t log_pa, uint64_t log_len, uint64_t reason, uint64_
     send("END\r\n", 5);
     { uint64_t t = ticks(); while (ticks() - t < 3 * freq()) service(); }
     usbgadget_stop();
-    log_str("returned: log and framebuffer sent\n"); log_flush();
+    log_str("returned: log and framebuffer sent; resetting\n"); log_flush();
+    /* A restored watchdog is not reliable across every kernel experiment (and fastboot may leave it off).
+     * The run is RAM-only either way: reset through PSCI here, back into the phone's normal boot path. */
+    (void)psci(0x84000009u, 0, 0, 0);      /* PSCI SYSTEM_RESET */
+    /* If the secure monitor ever refuses that, ask either cluster watchdog for a reset as Linux's
+     * s3c2410wdt_restart() does: control 0, count/data 0x80, enable + reset + div16 + prescale 0x20. */
+    for (uint64_t w = WDT0; w <= WDT1; w += WDT1 - WDT0) {
+        wr32(w, 0);
+        wr32(w + 8, 0x80);
+        wr32(w + 4, 0x80);
+        wr32(w, 0x2021);
+    }
 }

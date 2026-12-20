@@ -16,8 +16,11 @@
  *             table, the WLAN domain released (WLAON_QFPROM_PWR_CTRL's shutdown / low-rail bits cleared,
  *             which is what the v7 probe showed was missing), then the SBL (the first 512 KiB of
  *             fw/amss20.bin) handed to the chip over BHI and BHI_EXECENV awaited (0 PBL -> 1 SBL)
- *      4      the MHI context arrays built and the MMIO registers programmed, then the RESET -> READY
- *             transition awaited (MHISTATUS bit 0)
+ *      4      after the SBL has put the chip into MHI READY, the MHI context arrays and event rings
+ *             built as upstream MHI does, the MMIO registers programmed and M0 entered
+ *      5      the rest of the firmware (the full amss20.bin, fw/ of the small image or
+ *             /usr/local/share/hakios/fw/amss20.bin of the system image) sent over BHIe, then the
+ *             mission-mode execution environment awaited through the control event ring
  *
  * More boot-args: wifi_delay=SECONDS (10) before step 1 (the small image has to be there for the
  * firmware); wifi_dl_s=SECONDS (4) how long step 3 awaits the SBL; wifi_iatu=N read (1) or write (2) the
@@ -43,7 +46,10 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
+#include <sys/vnode.h>
+#include <sys/vnode_internal.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved here */
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -58,7 +64,7 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 #define PHY             0x14550000ull
 #define DBI             0x14800000ull
 #define PCS             0x14540000ull
-#define CFG             0x60ffe000ull   /* the "config" window (cfg0_base / cfg0_size) */
+#define CFG_PA          0x60ffe000ull   /* the "config" window (cfg0_base / cfg0_size) */
 #define CFG_SIZE        0x2000u
 #define CMU             0x14400000ull   /* CMU_HSI2 */
 #define CMUTOP          0x1e080000ull   /* CMU_TOP */
@@ -71,7 +77,7 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 #define SYSMMU          0x145c0000ull
 
 /* the chip's bar0, where Android puts it, and the outbound window the probe programs for it */
-#define BAR0            0x60200000ull
+#define BAR0_PA         0x60200000ull
 #define BAR0_SIZE       0x200000u       /* 2 MiB */
 
 /* the chip's remap window (cnss2's cnss_pci_select_window): on-chip registers at 0x80000 and above are
@@ -156,12 +162,28 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 #define BHI_ERRDBG3             0x3c
 #define BHI_SERIALNU            0x40
 
+/* BHIe, the vector-table DMA download used in the SBL for the firmware proper */
+#define BHIE_TXVECADDR_LOW      0x2c
+#define BHIE_TXVECADDR_HIGH     0x30
+#define BHIE_TXVECSIZE          0x34
+#define BHIE_TXVECDB            0x3c
+#define BHIE_TXVECSTATUS        0x44
+#define BHIE_STATUS_SUCCESS     0x2u
+#define BHIE_STATUS_ERROR       0x3u
+
 #define BHI_STATUS_MASK         0xc0000000u     /* bits 31:30: 0 reset, 2 taken, 3 error */
 #define BHI_STATUS_SUCCESS      0x2u
 #define BHI_STATUS_ERROR        0x3u
 #define MHICTRL_RESET           (1u << 1)
 #define MHICTRL_MHISTATE_MASK   0x0000ff00u
 #define MHISTATUS_READY         0x1u
+#define MHISTATUS_MHISTATE_MASK 0x0000ff00u
+#define MHI_STATE_M0            0x2u
+#define MHI_EE_SBL              1u
+#define MHI_EE_AMSS             2u
+#define MHI_EE_WFW              4u
+#define MHI_PKT_TYPE_EE_EVENT   0x40u
+#define WIFI_FW_DISK_PATH       "/usr/local/share/hakios/fw/amss20.bin"
 
 /* ---- the S2MPU (arch/arm64/kvm/s2mpu.c + kvm_s2mpu.h: same offsets, v8 = 0x11000000) ---- */
 #define S2MPU_CTRL0             0x0
@@ -186,8 +208,8 @@ extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 /* ---- the PCIe System MMU (exynos-pcie-iommu.h: SysMMU v8, VID 0) ---- */
 #define SYSMMU_CTRL             0x000
 #define SYSMMU_CFG              0x004
-#define SYSMMU_CTRL_ENABLE      (0x5)          /* the driver's CTRL_ENABLE (enable, the mode the kernel uses) */
-#define SYSMMU_CTRL_BLOCK       (0x7)
+#define SYSMMU_CTRL_ENABLE      (1u << 0)
+#define SYSMMU_CTRL_BLOCK       (1u << 1)
 #define SYSMMU_CTRL_DISABLE     0x0
 #define SYSMMU_VM_CTRL          0x8000          /* VID 0 (REG_MMU_CTRL_VID(0)) */
 #define SYSMMU_VM_FLPT_BASE     0x800c          /* the first-level page-table base (PPN) */
@@ -219,8 +241,9 @@ static const uint16_t dma_gates[] = { 0x20c0, 0x2028, 0x20b8, 0x20bc };
 static const uint16_t dma_qchs[] = { 0x3090, 0x3094, 0x3084 };
 
 static uint32_t steps, step;
-static vm_offset_t elbi, phy, dbi, pcs, cmu, cmutop, pmu, gph2, s2mpu, sysmmu;
-static bool link_up;            /* set by step 1; steps 2..4 touch the chip's bar only if it is */
+static vm_offset_t elbi, phy, dbi, pcs, cmu, cmutop, pmu, gph2, s2mpu, sysmmu, CFG, BAR0;
+static bool link_up;            /* set by step 1; steps 2..5 touch the chip's bar only if it is */
+static bool sbl_running;        /* set by step 3: BHI_EXECENV became SBL */
 /* what step 1 found and changed, to be put back by teardown (the probe restores all of it) */
 static uint32_t saved_con, saved_dat, saved_pud, saved_opt;
 static bool saved_bypassed;
@@ -308,182 +331,9 @@ smc_priv_reg(uint64_t reg, uint32_t mask, uint32_t val)
 	return (int)x0;
 }
 
-/* ---- a minimal ACPM client: read / update one S2MPG13 register (the probe's acpm.c, MIT, condensed) ---- */
-
-#define ACPM_MBOX       0x18210000u
-#define ACPM_SRAM       0x18500000u
-#define ACPM_SRAM_SIZE  0x48000u
-#define ACPM_INITDATA   0xa000u
-#define ACPM_CH_ID      2u
-#define ACPM_PMIC_ADDR  1u
-#define ACPM_SPEEDY     1u              /* the sub-PMIC (S2MPG13) is on speedy channel 1 */
-#define ACPM_INTGR1     0x40u
-#define ACPM_INTCR0     0x24u
-#define ACPM_INTSR0     0x2cu
-#define ACPM_STRIDE     0x48u
-#define INIT_CH_TAB     0x08u
-#define INIT_AP_MAX     0x18u
-#define D_ID            0u
-#define D_TYPE          3u
-#define D_RX_REAR       4u
-#define D_RX_FRONT      5u
-#define D_RX_BASE       6u
-#define D_TX_REAR       10u
-#define D_TX_FRONT      11u
-#define D_TX_BASE       12u
-#define D_Q_LEN         13u
-#define D_Q_ELEM        14u
-#define FUNC_READ       0u
-#define FUNC_UPDATE     2u
-#define SEQ_SHIFT       16u
-#define RET_SHIFT       24u
-
-static vm_offset_t acpm_mbox, acpm_sram;
-
-/* the channel's descriptor and queue pointers, read and validated once per transaction */
-struct acpm_chan {
-	uint32_t rr, rf, sr, sf, qlen, esz_b;
-	vm_offset_t req_rear, req_front, req_base, rsp_rear, rsp_front, rsp_base;
-};
-
-static int
-acpm_describe(struct acpm_chan *h)
-{
-	uintptr_t init = acpm_sram + ACPM_INITDATA;
-	uint32_t n, tab, id = 0, off, bytes, idx;
-	vm_offset_t desc;
-
-	h->req_rear = h->req_front = h->req_base = h->rsp_rear = h->rsp_front = h->rsp_base = 0;
-	h->rr = h->rf = h->sr = h->sf = h->qlen = h->esz_b = 0;
-	n = r32(init, INIT_AP_MAX);
-	tab = r32(init, INIT_CH_TAB);
-	if (n < 1 || n > 32 || (tab & 3u) || (uint64_t)tab + (uint64_t)n * ACPM_STRIDE > ACPM_SRAM_SIZE) {
-		return -1;
-	}
-	for (idx = 0; idx < n; idx++) {
-		id = r32(acpm_sram + tab, idx * ACPM_STRIDE + 4 * D_ID);
-		if (id == ACPM_CH_ID) {
-			break;
-		}
-	}
-	if (idx == n) {
-		return -2;
-	}
-	desc = acpm_sram + tab + idx * ACPM_STRIDE;
-	if (r32(desc, 4 * D_TYPE) != 1 || idx != ACPM_CH_ID) {
-		return -3;
-	}
-	h->qlen = r32(desc, 4 * D_Q_LEN);
-	h->esz_b = r32(desc, 4 * D_Q_ELEM);      /* q_elem_size, bytes (elem_unit 1) */
-	if (h->qlen < 3 || h->qlen > 256 || h->esz_b != 16) {
-		return -4;
-	}
-	/* the four pointer words and the two queue buffers, all SRAM offsets, bounds-checked */
-	bytes = h->qlen * h->esz_b;
-	off = r32(desc, 4 * D_RX_REAR);
-	if ((off & 3u) || off > ACPM_SRAM_SIZE - 4) {
-		return -5;
-	}
-	h->req_rear = acpm_sram + off;
-	off = r32(desc, 4 * D_RX_FRONT);
-	if ((off & 3u) || off > ACPM_SRAM_SIZE - 4) {
-		return -5;
-	}
-	h->req_front = acpm_sram + off;
-	off = r32(desc, 4 * D_TX_REAR);
-	if ((off & 3u) || off > ACPM_SRAM_SIZE - 4) {
-		return -5;
-	}
-	h->rsp_rear = acpm_sram + off;
-	off = r32(desc, 4 * D_TX_FRONT);
-	if ((off & 3u) || off > ACPM_SRAM_SIZE - 4) {
-		return -5;
-	}
-	h->rsp_front = acpm_sram + off;
-	off = r32(desc, 4 * D_RX_BASE);
-	if ((off & 3u) || (uint64_t)off + bytes > ACPM_SRAM_SIZE) {
-		return -6;
-	}
-	h->req_base = acpm_sram + off;
-	off = r32(desc, 4 * D_TX_BASE);
-	if ((off & 3u) || (uint64_t)off + bytes > ACPM_SRAM_SIZE) {
-		return -6;
-	}
-	h->rsp_base = acpm_sram + off;
-	h->rr = r32(h->req_rear, 0);
-	h->rf = r32(h->req_front, 0);
-	h->sr = r32(h->rsp_rear, 0);
-	h->sf = r32(h->rsp_front, 0);
-	if (h->rr >= h->qlen || h->rf >= h->qlen || h->sr >= h->qlen || h->sf >= h->qlen) {
-		return -7;
-	}
-	return 0;
-}
-
-/*
- * One 4-word request and its reply. w0 carries REG | (pmic_addr << 8) | (speedy << 12); w1 is FUNC_READ
- * (0) or FUNC_UPDATE | (val << 8) | (mask << 16). The reply's value is (rep[1] >> 8) & 0xff. No retry, no
- * rollback past the publish point, as acpm.c: a failure after the front write leaves the channel as it is.
- */
-static int
-acpm_xfer(uint32_t w0, uint32_t w1, uint32_t *value)
-{
-	static uint32_t seq = 1;
-	struct acpm_chan h;
-	uint32_t req[4], rep[4], nf, sf, sr, cnt;
-	vm_offset_t slot, ent;
-	int e;
-
-	seq = seq % 63u + 1u;
-	req[0] = w0 | (seq << SEQ_SHIFT);
-	req[1] = w1;
-	req[2] = req[3] = 0;
-	if ((e = acpm_describe(&h)) != 0) {
-		return e;
-	}
-	if (h.rf != h.rr || h.sf != h.sr) {             /* a queue is not empty: refuse, never touch it */
-		return -8;
-	}
-	nf = (h.rf + 1) % h.qlen;
-	if ((h.rf + 2) % h.qlen == h.sf || nf == h.rr) { /* the full conditions of acpm_ipc.c:712/:723 */
-		return -9;
-	}
-	slot = h.req_base + 16u * h.rf;
-	for (int i = 0; i < 4; i++) {
-		w32(slot, 4 * i, req[i]);
-	}
-	w32(h.req_front, 0, nf);                        /* published: the APM may run it from here on */
-	w32(acpm_mbox + ACPM_INTGR1, 0, 1u << ACPM_CH_ID);
-	for (uint64_t until = now_ms() + 50;;) {        /* 50 ms, the probe's bound */
-		sf = r32(h.rsp_front, 0);
-		sr = r32(h.rsp_rear, 0);
-		if (sf != sr) {
-			break;
-		}
-		if (now_ms() >= until) {
-			return -10;
-		}
-		delay(1000);
-	}
-	if (sf >= h.qlen || sr >= h.qlen) {
-		return -11;
-	}
-	ent = h.rsp_base + 16u * sr;
-	for (int i = 0; i < 4; i++) {
-		rep[i] = r32(ent, 4 * i);
-	}
-	cnt = (sf + h.qlen - sr) % h.qlen;
-	w32(h.rsp_rear, 0, sf);                         /* drain: rear := front */
-	w32(acpm_mbox + ACPM_INTCR0, 0, 1u << ACPM_CH_ID);
-	if (((rep[0] >> SEQ_SHIFT) & 0x3fu) != seq || cnt != 1) {
-		return -12;
-	}
-	if ((rep[1] >> RET_SHIFT) != 0) {
-		return -13;
-	}
-	*value = (rep[1] >> 8) & 0xffu;
-	return 0;
-}
+/* ---- the sub-PMIC, through the shared minimal ACPM client (hakios.lynx_acpm.c) ---- */
+extern int lynx_acpm_pmic13_read(uint8_t reg, uint32_t *value);
+extern int lynx_acpm_pmic13_update(uint8_t reg, uint32_t bits, uint32_t mask, uint32_t *value);
 
 /* the S2MPG13's LDO3S (0x2e, code 10 = 0.85 V) and LDO18S (0x3d, code 44 = 1.8 V): enable bits 7:6 */
 static int
@@ -492,7 +342,7 @@ acpm_rail_on(uint32_t reg, uint32_t vsel, const char *name)
 	uint32_t v = 0;
 	int e;
 
-	e = acpm_xfer((reg & 0xffu) | (ACPM_PMIC_ADDR << 8) | (ACPM_SPEEDY << 12), FUNC_READ, &v);
+	e = lynx_acpm_pmic13_read((uint8_t)reg, &v);
 	lynx_tlog("lynx_wifi: 1: %s: read err %d ctrl 0x%02x\n", name, e, v);
 	if (e != 0) {
 		return 0;
@@ -504,8 +354,8 @@ acpm_rail_on(uint32_t reg, uint32_t vsel, const char *name)
 		lynx_tlog("lynx_wifi: 1: %s: off, and its voltage code is not Android's (0x%02x)\n", name, v & 0x3fu);
 		return 0;
 	}
-	e = acpm_xfer((reg & 0xffu) | (ACPM_PMIC_ADDR << 8) | (ACPM_SPEEDY << 12), FUNC_UPDATE | (0xc0u << 8) | (0xc0u << 16), &v);
-	(void)acpm_xfer((reg & 0xffu) | (ACPM_PMIC_ADDR << 8) | (ACPM_SPEEDY << 12), FUNC_READ, &v);
+	e = lynx_acpm_pmic13_update((uint8_t)reg, 0xc0, 0xc0, &v);
+	(void)lynx_acpm_pmic13_read((uint8_t)reg, &v);
 	lynx_tlog("lynx_wifi: 1: %s: switched on: err %d ctrl now 0x%02x\n", name, e, v);
 	return e == 0 && (v & 0xc0u) != 0;
 }
@@ -838,7 +688,7 @@ lynx_wifi_step1(void)
 	/* the PHY isolation: if bit 0 is clear, EL3 must set it (the driver's write is an SMC) */
 	if (!(rd(pmu + 0x3ec4) & 1u)) {
 		lynx_tlog("lynx_wifi: 1: PHY isolation is on: asking EL3 for bypass\n");
-		lynx_tlog("lynx_wifi: 1: smc returns %d\n", smc_priv_reg(pmu + 0x3ec4, 0x1, 0x1));
+		lynx_tlog("lynx_wifi: 1: smc returns %d\n", smc_priv_reg(PMU + 0x3ec4, 0x1, 0x1));
 		delay(1000);
 		saved_bypassed = (rd(pmu + 0x3ec4) & 1u) != 0;
 		lynx_tlog("lynx_wifi: 1: pmu+0x3ec4 now 0x%x\n", rd(pmu + 0x3ec4));
@@ -876,10 +726,24 @@ lynx_wifi_step1(void)
 	lynx_tlog("lynx_wifi: 1: LINK UP (L0); rc ids 0x%x, lnkctl/lnksta 0x%x\n", rd(dbi + 0x0), rd(dbi + PCIE_CAP_OFFSET + 0x10));
 	delay(100000);                                  /* the wait before the first configuration request */
 
+	/* The PCIe apertures are not the SoC's own blocks: map them only once the link is there. */
+	if (CFG == 0) {
+		CFG = ml_io_map(CFG_PA, CFG_SIZE);
+	}
+	if (BAR0 == 0) {
+		BAR0 = ml_io_map(BAR0_PA, BAR0_SIZE);
+	}
+	if (CFG == 0 || BAR0 == 0) {
+		lynx_tlog("lynx_wifi: 1: the config/BAR apertures could not be mapped\n");
+		return;
+	}
+	lynx_tlog("lynx_wifi: 1: config/BAR apertures mapped\n");
+
+
 	/* the config viewport (bus 1, device 0, function 0) and the chip's configuration space */
-	wr(dbi + ATU0 + 0x08, (uint32_t)CFG);
+	wr(dbi + ATU0 + 0x08, (uint32_t)CFG_PA);
 	wr(dbi + ATU0 + 0x0C, 0);
-	wr(dbi + ATU0 + 0x10, (uint32_t)CFG + CFG_SIZE - 1);
+	wr(dbi + ATU0 + 0x10, (uint32_t)CFG_PA + CFG_SIZE - 1);
 	wr(dbi + ATU0 + 0x14, 1u << 24);
 	wr(dbi + ATU0 + 0x18, 0);
 	wr(dbi + ATU0 + 0x00, 0x4);                     /* PCIE_ATU_TYPE_CFG0 */
@@ -893,10 +757,10 @@ lynx_wifi_step1(void)
 	wr(CFG + 0x14, 0);
 	wr(dbi + 0x20, 0x6020u | (0x6030u << 16));
 	wr(dbi + ATU0 + 0x200 + 0x00, 0x0);
-	wr(dbi + ATU0 + 0x200 + 0x08, 0x60000000u);
+	wr(dbi + ATU0 + 0x200 + 0x08, (uint32_t)BAR0_PA);
 	wr(dbi + ATU0 + 0x200 + 0x0C, 0);
-	wr(dbi + ATU0 + 0x200 + 0x10, 0x60000000u + 0x200000u - 1);
-	wr(dbi + ATU0 + 0x200 + 0x14, 0x60000000u);
+	wr(dbi + ATU0 + 0x200 + 0x10, (uint32_t)BAR0_PA + BAR0_SIZE - 1);
+	wr(dbi + ATU0 + 0x200 + 0x14, (uint32_t)BAR0_PA);
 	wr(dbi + ATU0 + 0x200 + 0x18, 0);
 	wr(dbi + ATU0 + 0x200 + 0x04, 1u << 31);
 	rmw(CFG + 0x04, 0, 0x2u | 0x4u);                /* memory space, bus master */
@@ -940,9 +804,19 @@ lynx_wifi_step2(void)
 static void
 s2mpu_open(void)
 {
-	uint32_t ver = rd(s2mpu + S2MPU_VERSION), n = 0;
+	uint32_t ver = rd(s2mpu + S2MPU_VERSION), n = 0, level = 1;
 	uint64_t until;
 
+	/* pKVM owns these registers on production Pixels. As with the GPU block, direct
+	 * protection-table writes from EL1 are a diagnostic only: they can abort the bus.
+	 * Read-only is the default; wifi_s2mpu=2 is the old unreviewed write attempt.
+	 */
+	PE_parse_boot_argn("wifi_s2mpu", &level, sizeof(level));
+	lynx_tlog("lynx_wifi: 3: s2mpu: VERSION 0x%x, FAULT_STATUS 0x%x%s\n", ver, rd(s2mpu + S2MPU_FAULT_STATUS),
+	    level < 2 ? " (read-only)" : "");
+	if (level < 2) {
+		return;
+	}
 	if ((ver & S2MPU_VER_MASK) == S2MPU_VER_9) {    /* v9: contexts first, before the L1ENTRY writes mean anything */
 		uint32_t num = rd(s2mpu + S2MPU_NUM_CONTEXT) & 0xf, cfg = 0;
 
@@ -992,23 +866,37 @@ sysmmu_identity(void)
 {
 	vm_offset_t table = 0;
 
-	if (kmem_alloc_contig(kernel_map, &table, SYSMMU_LV1_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (kmem_alloc_contig(kernel_map, &table, SYSMMU_LV1_SIZE * 2, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		lynx_tlog("lynx_wifi: 3: no 256 KiB for the System MMU's first-level table\n");
+		lynx_tlog("lynx_wifi: 3: no memory for the System MMU's first-level table\n");
 		return;
+	}
+	{
+		uint64_t raw = kvtophys(table);
+		uint64_t aligned = (raw + SYSMMU_LV1_SIZE - 1) & ~(uint64_t)(SYSMMU_LV1_SIZE - 1);
+
+		table += aligned - raw;         /* the 256 KiB table must be aligned to its own size */
 	}
 	for (uint32_t i = 0; i < SYSMMU_LV1_ENTRIES; i++) {
 		*(volatile uint32_t *)(table + 4 * i) = (i << 16) | SYSMMU_SECT | SYSMMU_SHAREABLE;
 	}
 	clean_dcache(table, SYSMMU_LV1_SIZE, FALSE);
 
-	wr(sysmmu + SYSMMU_CTRL, SYSMMU_CTRL_BLOCK);    /* block while the table goes in */
-	wr(sysmmu + SYSMMU_VM_FLPT_BASE, (uint32_t)(kvtophys(table) >> 12));
-	wr(sysmmu + SYSMMU_VM_ALL_INV, 1);
-	wr(sysmmu + SYSMMU_VM_CTRL, SYSMMU_VID_STALL | SYSMMU_VID_ENABLE);       /* stall on fault, VID 0 on */
-	wr(sysmmu + SYSMMU_CTRL, SYSMMU_CTRL_ENABLE);
+	{
+		uint32_t before = rd(sysmmu + SYSMMU_CTRL);
+
+		wr(sysmmu + SYSMMU_CTRL, before | SYSMMU_CTRL_BLOCK);    /* block while the table goes in */
+		for (uint32_t vid = 0; vid < 8; vid++) {
+			vm_offset_t v = sysmmu + SYSMMU_VM_CTRL + vid * 0x1000;
+
+			wr(v + 0x0c, (uint32_t)(kvtophys(table) >> 12));
+			wr(v + 0x10, 1);
+			wr(v, SYSMMU_VID_STALL | SYSMMU_VID_ENABLE);       /* every VID 1:1: the chip's VID is not proven */
+		}
+		wr(sysmmu + SYSMMU_CTRL, before | SYSMMU_CTRL_ENABLE);
+	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	lynx_tlog("lynx_wifi: 3: the System MMU: 1:1 table at 0x%llx, CTRL 0x%x\n", kvtophys(table), rd(sysmmu + SYSMMU_CTRL));
+	lynx_tlog("lynx_wifi: 3: the System MMU: 1:1 table at 0x%llx for VIDs 0-7, CTRL 0x%x\n", kvtophys(table), rd(sysmmu + SYSMMU_CTRL));
 }
 
 /* the DMA gates' own clocks, then the gates themselves (the probe gates these before touching S2MPU/SysMMU) */
@@ -1149,6 +1037,7 @@ bhi_download(uint64_t img)
 	    rd(bar + bhi + BHI_ERRCODE), rd(bar + bhi + BHI_ERRDBG1), rd(bar + bhi + BHI_ERRDBG2), rd(bar + bhi + BHI_ERRDBG3),
 	    rd(bar + MHISTATUS), rd(bar + MHICTRL), rd(bar + MHIVER));
 	if (ee == 1) {
+		sbl_running = true;
 		lynx_tlog("lynx_wifi: 3: WIFI FIRST LOADER (SBL) RUNNING: the chip read our memory\n");
 	} else if (((st >> 30) & 3u) == BHI_STATUS_SUCCESS) {
 		lynx_tlog("lynx_wifi: 3: image taken, but no SBL yet\n");
@@ -1178,7 +1067,16 @@ lynx_wifi_step3(void)
 	}
 	dma_gates_on();
 	s2mpu_open();
-	sysmmu_identity();
+	{
+		uint32_t use_sysmmu = 0;
+
+		PE_parse_boot_argn("wifi_sysmmu", &use_sysmmu, sizeof(use_sysmmu));
+		if (use_sysmmu) {
+			sysmmu_identity();
+		} else {
+			lynx_tlog("lynx_wifi: 3: the System MMU is left bypassed (the working lynx Linux shape; wifi_sysmmu=1 translates 1:1)\n");
+		}
+	}
 	wlaon_pwr_ctrl();               /* release the WLAN domain before the doorbell (the v7 finding) */
 	{
 		uint32_t iatu = 0;
@@ -1189,30 +1087,138 @@ lynx_wifi_step3(void)
 	bhi_download(phys);
 }
 
-/* ---- step 4: the MHI context arrays and the RESET -> READY transition ---- */
+/* ---- step 4: MHI READY, the context arrays and event rings, then M0 ---- */
 
 /*
  * Every MHI context -- channel, event, command -- is the same shape (struct mhi_chan_ctxt /
  * mhi_event_ctxt / mhi_cmd_ctxt in common.h): three 32-bit words, then four 64-bit ring words
- * (base, len, read ptr, write ptr), all packed at 4-byte alignment: 44 bytes.
+ * (base, len, read ptr, write ptr), all packed at 4-byte alignment: 44 bytes. The rings themselves
+ * are separate memory. An earlier draft pointed rbase at the context memory and promised a 1024-byte
+ * ring there, which would have let the chip write past the allocation; never do that.
  */
 struct mhi_ctxt { uint32_t w[11]; };
 #define MHI_CTX_SIZE    sizeof(struct mhi_ctxt)
+#define MHI_RING_ELEMENT_SIZE   16u
+#define MHI_ER0_ELEMENTS        32u             /* ath11k_mhi_events_qca6390[0]: control */
+#define MHI_ER1_ELEMENTS        256u            /* [1]: the IPCR channels' data events */
+#define MHI_CMD_ELEMENTS        128u            /* upstream CMD_EL_PER_RING */
+#define MHI_ER0_LEN             (MHI_ER0_ELEMENTS * MHI_RING_ELEMENT_SIZE)
+#define MHI_ER1_LEN             (MHI_ER1_ELEMENTS * MHI_RING_ELEMENT_SIZE)
+#define MHI_CMD_LEN             (MHI_CMD_ELEMENTS * MHI_RING_ELEMENT_SIZE)
+#define MHI_EVENT_RINGS         2u
+#define MHI_MAX_CHANNELS      128u            /* ath11k qca6390 controller config */
+
+static vm_offset_t mhi_chan_ctx, mhi_event_ctx, mhi_cmd_ctx, mhi_cmd_ring;
+static vm_offset_t mhi_event_ring[MHI_EVENT_RINGS];
+static uint64_t mhi_event_ring_pa[MHI_EVENT_RINGS], mhi_cmd_ring_pa;
+static const uint32_t mhi_event_ring_len[MHI_EVENT_RINGS] = { MHI_ER0_LEN, MHI_ER1_LEN };
+static uint32_t mhi_event_rp[MHI_EVENT_RINGS], mhi_event_wp[MHI_EVENT_RINGS];
+static bool mhi_contexts_ready;
+
+static uint64_t
+ctxt_q(vm_offset_t ctx, unsigned int word)
+{
+	return *(volatile uint32_t *)(ctx + 4 * word) | ((uint64_t)*(volatile uint32_t *)(ctx + 4 * (word + 1)) << 32);
+}
+
+static void
+ctxt_set_q(vm_offset_t ctx, unsigned int word, uint64_t value)
+{
+	*(volatile uint32_t *)(ctx + 4 * word) = (uint32_t)value;
+	*(volatile uint32_t *)(ctx + 4 * (word + 1)) = (uint32_t)(value >> 32);
+}
+
+static void
+mhi_write_db(vm_offset_t db, uint64_t value)
+{
+	wr(db + 4, (uint32_t)(value >> 32));
+	wr(db, (uint32_t)value);
+}
+
+static void
+event_ring_db(unsigned int ring)
+{
+	vm_offset_t bar = BAR0;
+	uint32_t off = rd(bar + ERDBOFF);
+
+	if (off != 0 && off < BAR0_SIZE - 8 * MHI_EVENT_RINGS) {
+		mhi_write_db(bar + off + 8 * ring, mhi_event_ring_pa[ring] + mhi_event_wp[ring]);
+	}
+}
+
+/* consume new events of a ring; returns a bit mask of execution environments whose EE events were seen */
+static uint32_t
+scan_events(unsigned int ring, const char *when)
+{
+	vm_offset_t ctx, base;
+	uint64_t dev_rp, rp;
+	uint32_t seen = 0, count = 0, len;
+
+	if (!mhi_contexts_ready || ring >= MHI_EVENT_RINGS || mhi_event_ring[ring] == 0) {
+		return 0;
+	}
+	ctx = mhi_event_ctx + ring * MHI_CTX_SIZE;
+	base = mhi_event_ring[ring];
+	len = mhi_event_ring_len[ring];
+	flush_dcache(mhi_event_ctx, MHI_EVENT_RINGS * MHI_CTX_SIZE, FALSE);
+	dev_rp = ctxt_q(ctx, 7);                        /* rp is the device's producer pointer */
+	if (dev_rp < mhi_event_ring_pa[ring] || dev_rp >= mhi_event_ring_pa[ring] + len ||
+	    ((dev_rp - mhi_event_ring_pa[ring]) & (MHI_RING_ELEMENT_SIZE - 1)) != 0) {
+		lynx_tlog("lynx_wifi: er%u: bad device rp 0x%llx (%s)\n", ring, dev_rp, when);
+		return 0;
+	}
+	flush_dcache(base, len, FALSE);
+	for (;;) {
+		uint64_t want = mhi_event_ring_pa[ring] + mhi_event_rp[ring];
+		volatile uint32_t *e;
+		uint32_t d0, d1, type;
+
+		if (want == dev_rp || count > len / MHI_RING_ELEMENT_SIZE + 1) {
+			break;
+		}
+		e = (volatile uint32_t *)(base + mhi_event_rp[ring]);
+		rp = *(volatile uint64_t *)e;
+		d0 = e[2];
+		d1 = e[3];
+		type = (d1 >> 16) & 0xff;
+		if (type == MHI_PKT_TYPE_EE_EVENT) {
+			uint32_t ee = (d0 >> 24) & 0xff;
+
+			seen |= 1u << ee;
+			lynx_tlog("lynx_wifi: er%u: execution environment %u (%s)\n", ring, ee, when);
+		} else {
+			lynx_tlog("lynx_wifi: er%u: event type 0x%x, dword0 0x%x, ptr 0x%llx (%s)\n", ring, type, d0,
+			    (unsigned long long)rp, when);
+		}
+		mhi_event_rp[ring] = (mhi_event_rp[ring] + MHI_RING_ELEMENT_SIZE) % len;
+		mhi_event_wp[ring] = (mhi_event_wp[ring] + MHI_RING_ELEMENT_SIZE) % len;
+		count++;
+	}
+	if (count != 0) {
+		ctxt_set_q(ctx, 9, mhi_event_ring_pa[ring] + mhi_event_wp[ring]);
+		clean_dcache(ctx, MHI_CTX_SIZE, FALSE);
+		event_ring_db(ring);
+	}
+	return seen;
+}
 
 static void
 lynx_wifi_step4(void)
 {
 	vm_offset_t bar = BAR0;
 	uint32_t cfg, nch, ner;
-	vm_offset_t chan = 0, ev = 0, cmd = 0;
-	uint64_t chan_pa, ev_pa, cmd_pa;
-	struct mhi_ctxt *e, *c;
+	vm_offset_t chan = 0, ev = 0, cmd = 0, cmdring = 0;
+	uint64_t chan_pa, ev_pa, cmd_pa, cmdring_pa;
 
-	if (!announce(4, "the MHI contexts and the RESET -> READY transition")) {
+	if (!announce(4, "the MHI contexts, event rings and the move into M0")) {
 		return;
 	}
 	if (!link_up) {
 		lynx_tlog("lynx_wifi: 4: no link: nothing is done\n");
+		return;
+	}
+	if (!sbl_running) {
+		lynx_tlog("lynx_wifi: 4: the SBL did not run: the contexts are not offered\n");
 		return;
 	}
 	cfg = rd(bar + MHICFG);
@@ -1223,49 +1229,77 @@ lynx_wifi_step4(void)
 		lynx_tlog("lynx_wifi: 4: the chip has no channels or event rings yet: not READY\n");
 		return;
 	}
-	if (kmem_alloc_contig(kernel_map, &chan, nch * MHI_CTX_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (kmem_alloc_contig(kernel_map, &chan, MHI_MAX_CHANNELS * MHI_CTX_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
-	    kmem_alloc_contig(kernel_map, &ev, ner * MHI_CTX_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    kmem_alloc_contig(kernel_map, &ev, MHI_EVENT_RINGS * MHI_CTX_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
 	    kmem_alloc_contig(kernel_map, &cmd, MHI_CTX_SIZE, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
+	    kmem_alloc_contig(kernel_map, &cmdring, MHI_CMD_LEN, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
+	    kmem_alloc_contig(kernel_map, &mhi_event_ring[0], MHI_ER0_LEN, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
+	    kmem_alloc_contig(kernel_map, &mhi_event_ring[1], MHI_ER1_LEN, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		lynx_tlog("lynx_wifi: 4: no memory for the MHI context arrays\n");
+		lynx_tlog("lynx_wifi: 4: no memory for the MHI context arrays and rings\n");
 		return;
 	}
-	/* event ring 0: valid, its own (empty) ring, no msivec; the channels stay disabled (zero) */
+
+	/* upstream order: RESET clears and the SBL puts the chip into READY; only then are the context addresses written */
+	if (!wait_for(bar + MHICTRL, MHICTRL_RESET, 0, 2000)) {
+		lynx_tlog("lynx_wifi: 4: MHI reset did not clear (MHICTRL 0x%x)\n", rd(bar + MHICTRL));
+		return;
+	}
+	if (!wait_for(bar + MHISTATUS, MHISTATUS_READY, MHISTATUS_READY, 2000)) {
+		lynx_tlog("lynx_wifi: 4: the chip did not enter MHI Ready (MHISTATUS 0x%x)\n", rd(bar + MHISTATUS));
+		return;
+	}
+	lynx_tlog("lynx_wifi: 4: MHI READY before the contexts (MHISTATUS 0x%x, MHICTRL 0x%x)\n", rd(bar + MHISTATUS),
+	    rd(bar + MHICTRL));
+
+	mhi_event_ring_pa[0] = kvtophys(mhi_event_ring[0]);
+	mhi_event_ring_pa[1] = kvtophys(mhi_event_ring[1]);
+	cmdring_pa = kvtophys(cmdring);
 	ev_pa = kvtophys(ev);
-	e = (struct mhi_ctxt *)ev;
-	e[0].w[1] = 1;                          /* ertype = MHI_ER_TYPE_VALID */
-	e[0].w[3] = (uint32_t)ev_pa;            /* rbase */
-	e[0].w[4] = (uint32_t)(ev_pa >> 32);
-	e[0].w[5] = 1024;                       /* rlen (64 ring elements x 16 bytes) */
-	e[0].w[6] = 0;
-	e[0].w[7] = (uint32_t)ev_pa;            /* rp == wp == base: the ring is empty */
-	e[0].w[8] = (uint32_t)(ev_pa >> 32);
-	e[0].w[9] = (uint32_t)ev_pa;
-	e[0].w[10] = (uint32_t)(ev_pa >> 32);
+	for (unsigned int i = 0; i < MHI_EVENT_RINGS; i++) {
+		vm_offset_t e = ev + i * MHI_CTX_SIZE;
+
+		*(volatile uint32_t *)(e + 0) = i == 1 ? 1u << 16 : 0;  /* ring 1: one ms irq moderation */
+		*(volatile uint32_t *)(e + 4) = 1;              /* ertype = MHI_ER_TYPE_VALID */
+		*(volatile uint32_t *)(e + 8) = i + 1;           /* ath11k's event irq indices 1 and 2 */
+		ctxt_set_q(e, 3, mhi_event_ring_pa[i]);
+		ctxt_set_q(e, 5, mhi_event_ring_len[i]);
+		ctxt_set_q(e, 7, mhi_event_ring_pa[i]);
+		ctxt_set_q(e, 9, mhi_event_ring_pa[i]);
+	}
+	/* channels 20 and 21 are ath11k's two IPCR channels: disabled, burst doorbells off, event ring 1 */
+	for (unsigned int i = 0; i < 2; i++) {
+		vm_offset_t c = chan + (20 + i) * MHI_CTX_SIZE;
+
+		*(volatile uint32_t *)(c + 0) = 2u << 8;        /* CHCFG: disabled, MHI_DB_BRST_DISABLE, pollcfg 0 */
+		*(volatile uint32_t *)(c + 4) = i == 0 ? 1u : 2u; /* outbound to the device / inbound from it */
+		*(volatile uint32_t *)(c + 8) = 1;
+	}
+	clean_dcache(chan, MHI_MAX_CHANNELS * MHI_CTX_SIZE, FALSE);
 	cmd_pa = kvtophys(cmd);
-	c = (struct mhi_ctxt *)cmd;
-	c->w[3] = (uint32_t)cmd_pa;             /* the command ring, same shape, empty */
-	c->w[4] = (uint32_t)(cmd_pa >> 32);
-	c->w[5] = 1024;
-	c->w[6] = 0;
-	c->w[7] = (uint32_t)cmd_pa;
-	c->w[8] = (uint32_t)(cmd_pa >> 32);
-	c->w[9] = (uint32_t)cmd_pa;
-	c->w[10] = (uint32_t)(cmd_pa >> 32);
-	clean_dcache(ev, ner * MHI_CTX_SIZE, FALSE);
+	ctxt_set_q(cmd, 3, cmdring_pa);
+	ctxt_set_q(cmd, 5, MHI_CMD_LEN);
+	ctxt_set_q(cmd, 7, cmdring_pa);
+	ctxt_set_q(cmd, 9, cmdring_pa);
+	clean_dcache(ev, MHI_EVENT_RINGS * MHI_CTX_SIZE, FALSE);
 	clean_dcache(cmd, MHI_CTX_SIZE, FALSE);
+	clean_dcache(mhi_event_ring[0], MHI_ER0_LEN, FALSE);
+	clean_dcache(mhi_event_ring[1], MHI_ER1_LEN, FALSE);
+	clean_dcache(cmdring, MHI_CMD_LEN, FALSE);
 	chan_pa = kvtophys(chan);
 
-	/* the MMIO registers: the context array bases, the event-ring count, the control/data windows */
 	wr(bar + CCABAP_LOWER, (uint32_t)chan_pa);
 	wr(bar + CCABAP_HIGHER, (uint32_t)(chan_pa >> 32));
 	wr(bar + ECABAP_LOWER, (uint32_t)ev_pa);
 	wr(bar + ECABAP_HIGHER, (uint32_t)(ev_pa >> 32));
 	wr(bar + CRCBAP_LOWER, (uint32_t)cmd_pa);
 	wr(bar + CRCBAP_HIGHER, (uint32_t)(cmd_pa >> 32));
-	wr(bar + MHICFG, (cfg & 0x0000ffffu) | (1u << 16));     /* keep NCH/NHWCH, tell it one event ring */
+	wr(bar + MHICFG, (cfg & ~0xffff0000u) | (MHI_EVENT_RINGS << 16));       /* two software event rings, no hardware rings */
 	wr(bar + MHICTRLBASE_LOWER, 0);
 	wr(bar + MHICTRLBASE_HIGHER, 0);
 	wr(bar + MHICTRLLIMIT_LOWER, 0xffffffffu);
@@ -1275,17 +1309,232 @@ lynx_wifi_step4(void)
 	wr(bar + MHIDATALIMIT_LOWER, 0xffffffffu);
 	wr(bar + MHIDATALIMIT_HIGHER, 0xf);
 
-	/* RESET is cleared by the chip when it has taken the contexts; then READY (MHISTATUS bit 0) */
-	wr(bar + MHICTRL, MHICTRL_RESET);
-	if (!wait_for(bar + MHICTRL, MHICTRL_RESET, 0, 1000)) {
-		lynx_tlog("lynx_wifi: 4: the chip did not clear MHI Reset (MHICTRL 0x%x)\n", rd(bar + MHICTRL));
+	mhi_chan_ctx = chan;
+	mhi_event_ctx = ev;
+	mhi_cmd_ctx = cmd;
+	mhi_cmd_ring = cmdring;
+	mhi_cmd_ring_pa = cmdring_pa;
+	mhi_contexts_ready = true;
+
+	/* all elements of both software event rings are free space for the device (upstream's READY transition) */
+	for (unsigned int i = 0; i < MHI_EVENT_RINGS; i++) {
+		mhi_event_rp[i] = 0;
+		mhi_event_wp[i] = mhi_event_ring_len[i] - MHI_RING_ELEMENT_SIZE;
+		ctxt_set_q(ev + i * MHI_CTX_SIZE, 9, mhi_event_ring_pa[i] + mhi_event_wp[i]);
+	}
+	clean_dcache(ev, MHI_EVENT_RINGS * MHI_CTX_SIZE, FALSE);
+	event_ring_db(0);
+	event_ring_db(1);
+
+	/* M0: the SBL now reports itself through the control event ring and accepts the BHIe firmware download */
+	rmw(bar + MHICTRL, MHICTRL_MHISTATE_MASK, MHI_STATE_M0 << 8);
+	if (!wait_for(bar + MHISTATUS, MHISTATUS_MHISTATE_MASK, MHI_STATE_M0 << 8, 1000)) {
+		lynx_tlog("lynx_wifi: 4: M0 not reflected yet: MHISTATUS 0x%x MHICTRL 0x%x\n", rd(bar + MHISTATUS),
+		    rd(bar + MHICTRL));
+	} else {
+		lynx_tlog("lynx_wifi: 4: THE CHIP IS IN M0 (MHISTATUS 0x%x, MHICTRL 0x%x)\n", rd(bar + MHISTATUS),
+		    rd(bar + MHICTRL));
+	}
+	(void)scan_events(0, "after M0");
+}
+
+/* ---- step 5: the firmware proper over BHIe, then mission mode ---- */
+
+/* read the full firmware from the system image, as the AoC driver does (fw/ of the RAM image only has the SBL slice) */
+static uint8_t *
+wifi_disk_file(uint64_t *size)
+{
+	char path[128] = WIFI_FW_DISK_PATH;
+	vfs_context_t context = vfs_context_kernel();
+	vnode_t vnode = NULLVP;
+	struct vnode_attr attributes;
+	uint8_t *data;
+	int left = 0, error;
+
+	PE_parse_boot_argn("wifi_fw", path, sizeof(path));
+	if (rootvnode == NULLVP || vnode_lookup(path, 0, &vnode, context) != 0) {
+		lynx_tlog("lynx_wifi: 5: no %s on the disk\n", path);
+		return NULL;
+	}
+	VATTR_INIT(&attributes);
+	VATTR_WANTED(&attributes, va_data_size);
+	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size <= SBL_SIZE ||
+	    attributes.va_data_size > (16u << 20)) {
+		vnode_put(vnode);
+		lynx_tlog("lynx_wifi: 5: %s: not a size an amss image has (%llu)\n", path,
+		    (uint64_t)attributes.va_data_size);
+		return NULL;
+	}
+	data = kalloc_data(attributes.va_data_size, Z_WAITOK);
+	if (data == NULL) {
+		vnode_put(vnode);
+		return NULL;
+	}
+	error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
+	    vfs_context_ucred(context), &left, vfs_context_proc(context));
+	vnode_put(vnode);
+	if (error != 0 || left != 0) {
+		lynx_tlog("lynx_wifi: 5: %s: read error %d, %d bytes left\n", path, error, left);
+		kfree_data(data, attributes.va_data_size);
+		return NULL;
+	}
+	*size = attributes.va_data_size;
+	lynx_tlog("lynx_wifi: 5: the full firmware from the disk: %s (%llu bytes)\n", path, *size);
+	return data;
+}
+
+struct bhi_vec_entry { uint64_t dma_addr, size; };
+#define BHIE_SEGMENT            0x80000u
+#define BHIE_MAX_SEGMENTS       20u
+
+static bool
+bhie_download(const uint8_t *fw, uint64_t size)
+{
+	vm_offset_t bar = BAR0, bhie = rd(bar + BHIEOFF);
+	vm_offset_t segs[BHIE_MAX_SEGMENTS];
+	vm_offset_t table = 0;
+	uint64_t table_pa = 0;
+	uint32_t pieces, status = 0;
+	uint64_t until, left = size;
+	const uint8_t *from = fw;
+
+	if (bhie == 0 || bhie >= 0x100000 || (bhie & 3)) {
+		lynx_tlog("lynx_wifi: 5: no usable BHIe (BHIEOFF 0x%x)\n", bhie);
+		return false;
+	}
+	memset(segs, 0, sizeof(segs));
+	pieces = (uint32_t)((size + BHIE_SEGMENT - 1) / BHIE_SEGMENT);
+	if (pieces == 0 || pieces + 1 > BHIE_MAX_SEGMENTS) {
+		lynx_tlog("lynx_wifi: 5: %llu bytes need too many BHIe segments\n", size);
+		return false;
+	}
+	for (uint32_t i = 0; i < pieces; i++) {
+		if (kmem_alloc_contig(kernel_map, &segs[i], BHIE_SEGMENT, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			lynx_tlog("lynx_wifi: 5: no 512 KiB for BHIe segment %u\n", i);
+			return false;
+		}
+	}
+	/* the vector table is the last entry's memory, as mhi_alloc_bhie_table() makes it */
+	{
+		uint32_t table_bytes = pieces * sizeof(struct bhi_vec_entry);
+
+		if (kmem_alloc_contig(kernel_map, &table, table_bytes, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			lynx_tlog("lynx_wifi: 5: no memory for the BHIe vector table\n");
+			return false;
+		}
+		table_pa = kvtophys(table);
+		for (uint32_t i = 0; i < pieces; i++) {
+			uint32_t n = left > BHIE_SEGMENT ? BHIE_SEGMENT : (uint32_t)left;
+			struct bhi_vec_entry *e = (struct bhi_vec_entry *)table + i;
+
+			memcpy((void *)segs[i], from, n);
+			clean_dcache(segs[i], BHIE_SEGMENT, FALSE);
+			e->dma_addr = kvtophys(segs[i]);
+			e->size = n;
+			from += n;
+			left -= n;
+		}
+		clean_dcache(table, table_bytes, FALSE);
+		lynx_tlog("lynx_wifi: 5: BHIe: %u segments, the vector table at 0x%llx (%u bytes)\n", pieces, table_pa,
+		    table_bytes);
+		wr(bar + bhie + BHIE_TXVECADDR_HIGH, (uint32_t)(table_pa >> 32));
+		wr(bar + bhie + BHIE_TXVECADDR_LOW, (uint32_t)table_pa);
+		wr(bar + bhie + BHIE_TXVECSIZE, table_bytes);
+		wr(bar + bhie + BHIE_TXVECDB, 0x12345u);          /* a nonzero sequence number */
+	}
+	until = now_ms() + 20000;
+	for (;;) {
+		uint32_t v = rd(bar + bhie + BHIE_TXVECSTATUS);
+
+		status = (v >> 30) & 3u;
+		if (status != 0 || now_ms() >= until) {
+			lynx_tlog("lynx_wifi: 5: BHIE_TXVECSTATUS 0x%x (status %u)\n", v, status);
+			break;
+		}
+		delay(1000);
+	}
+	if (status == BHIE_STATUS_SUCCESS) {
+		lynx_tlog("lynx_wifi: 5: THE FIRMWARE PROPER WAS TAKEN over BHIe\n");
+		return true;
+	}
+	lynx_tlog("lynx_wifi: 5: BHIe DOWNLOAD DID NOT COMPLETE%s\n", status == BHIE_STATUS_ERROR ? " (the chip reports an error)" : "");
+	return false;
+}
+
+static void
+lynx_wifi_step5(void)
+{
+	vm_offset_t bar = BAR0;
+	uint64_t size = 0;
+	const uint8_t *fw;
+	uint8_t *disk = NULL;
+	uint32_t seen = 0;
+	uint64_t until;
+
+	if (!announce(5, "the firmware proper over BHIe, then mission mode")) {
 		return;
 	}
-	if (!wait_for(bar + MHISTATUS, MHISTATUS_READY, MHISTATUS_READY, 1000)) {
-		lynx_tlog("lynx_wifi: 4: the chip did not enter MHI Ready (MHISTATUS 0x%x)\n", rd(bar + MHISTATUS));
+	if (!mhi_contexts_ready) {
+		lynx_tlog("lynx_wifi: 5: no MHI contexts: nothing is done\n");
 		return;
 	}
-	lynx_tlog("lynx_wifi: 4: THE CHIP IS IN MHI READY (MHISTATUS 0x%x, MHICTRL 0x%x)\n", rd(bar + MHISTATUS), rd(bar + MHICTRL));
+	until = now_ms() + 5000;
+	while (!(seen & (1u << MHI_EE_SBL)) && now_ms() < until) {
+		seen |= scan_events(0, "waiting for the SBL");
+		if (!(seen & (1u << MHI_EE_SBL))) {
+			delay(20000);
+		}
+	}
+	if (!(seen & (1u << MHI_EE_SBL))) {
+		lynx_tlog("lynx_wifi: 5: no SBL event in the control ring (BHI_EXECENV 0x%x): the download is not attempted\n",
+		    rd(bar + rd(bar + BHIOFF) + BHI_EXECENV));
+		return;
+	}
+
+	fw = hakios_image_file("fw", FW_NAME, &size, NULL);
+	if (fw == NULL || size <= SBL_SIZE) {
+		size = 0;
+		fw = NULL;
+	}
+	if (fw == NULL && (disk = wifi_disk_file(&size)) != NULL) {
+		fw = disk;
+	}
+	if (fw == NULL) {
+		lynx_tlog("lynx_wifi: 5: no full amss20.bin: only the first 512 KiB is in fw/ of the RAM image\n");
+		return;
+	}
+	/* upstream's fbc rule: when a second ELF begins after the SBL, it alone is sent; otherwise the whole image is */
+	if (size > SBL_SIZE + 4 && memcmp(fw + SBL_SIZE, "\177" "ELF", 4) == 0) {
+		fw += SBL_SIZE;
+		size -= SBL_SIZE;
+	}
+	lynx_tlog("lynx_wifi: 5: sending %llu bytes of firmware over BHIe\n", size);
+	if (!bhie_download(fw, size)) {
+		if (disk != NULL) {
+			kfree_data(disk, disk == fw ? size : size + SBL_SIZE);
+		}
+		return;
+	}
+	if (disk != NULL) {
+		kfree_data(disk, disk == fw ? size : size + SBL_SIZE);
+	}
+
+	seen = 0;
+	until = now_ms() + 20000;
+	while (!(seen & ((1u << MHI_EE_AMSS) | (1u << MHI_EE_WFW))) && now_ms() < until) {
+		seen |= scan_events(0, "waiting for mission mode");
+		delay(20000);
+	}
+	if (seen & (1u << MHI_EE_AMSS)) {
+		lynx_tlog("lynx_wifi: 5: MISSION MODE (AMSS): the full Wi-Fi firmware is running\n");
+	} else if (seen & (1u << MHI_EE_WFW)) {
+		lynx_tlog("lynx_wifi: 5: MISSION MODE (WFW): the full Wi-Fi firmware is running\n");
+	} else {
+		lynx_tlog("lynx_wifi: 5: no mission-mode event within 20 seconds (MHISTATUS 0x%x MHICTRL 0x%x)\n",
+		    rd(bar + MHISTATUS), rd(bar + MHICTRL));
+	}
 }
 
 /* ---- off again, in the reverse order, only what was turned on ---- */
@@ -1317,7 +1566,7 @@ lynx_wifi_teardown(void)
 	wr(gph2, saved_con);
 	rmw(gph2 + 4, 0x33u, saved_dat & 0x33u);
 	if (saved_bypassed) {
-		smc_priv_reg(pmu + 0x3ec4, 0x1, 0x0);   /* the PHY isolation back on, as ABL had it */
+		smc_priv_reg(PMU + 0x3ec4, 0x1, 0x0);   /* the PHY isolation back on, as ABL had it */
 	}
 	wr(cmu + 0x800, saved_opt);
 	link_up = false;
@@ -1328,9 +1577,11 @@ lynx_wifi_run(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t keep = 0;
 
+	lynx_tlog("lynx_wifi: probe thread alive\n");
+
 	elbi = ml_io_map(ELBI, MAP_SIZE);
 	phy = ml_io_map(PHY, MAP_SIZE);
-	dbi = ml_io_map(DBI, MAP_SIZE);
+	dbi = ml_io_map(DBI, 0x301000);
 	pcs = ml_io_map(PCS, MAP_SIZE);
 	cmu = ml_io_map(CMU, MAP_SIZE);
 	cmutop = ml_io_map(CMUTOP, MAP_SIZE);
@@ -1338,9 +1589,7 @@ lynx_wifi_run(__unused void *parameter, __unused wait_result_t result)
 	gph2 = ml_io_map(GPH2, MAP_SIZE);
 	s2mpu = ml_io_map(S2MPU, MAP_SIZE);
 	sysmmu = ml_io_map(SYSMMU, MAP_SIZE);
-	acpm_mbox = ml_io_map(ACPM_MBOX, 0x1000);
-	acpm_sram = ml_io_map(ACPM_SRAM, ACPM_SRAM_SIZE);
-	if (!elbi || !phy || !dbi || !pcs || !cmu || !cmutop || !pmu || !gph2 || !s2mpu || !sysmmu || !acpm_mbox || !acpm_sram) {
+	if (!elbi || !phy || !dbi || !pcs || !cmu || !cmutop || !pmu || !gph2 || !s2mpu || !sysmmu) {
 		lynx_tlog("lynx_wifi: a block could not be mapped: nothing is done\n");
 		return;
 	}
@@ -1348,6 +1597,7 @@ lynx_wifi_run(__unused void *parameter, __unused wait_result_t result)
 	lynx_wifi_step2();
 	lynx_wifi_step3();
 	lynx_wifi_step4();
+	lynx_wifi_step5();
 	PE_parse_boot_argn("wifi_keep", &keep, sizeof(keep));
 	if (!keep) {
 		lynx_wifi_teardown();
@@ -1361,12 +1611,15 @@ lynx_wifi_call(thread_call_param_t which, __unused thread_call_param_t p1)
 	(void)p1;
 	thread_t thread;
 
-	if (kernel_thread_start(lynx_wifi_run, NULL, &thread) == KERN_SUCCESS) {
+	kern_return_t kr = kernel_thread_start(lynx_wifi_run, NULL, &thread);
+
+	lynx_tlog("lynx_wifi: probe thread start %d\n", kr);
+	if (kr == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }
 
-static void
+void
 lynx_wifi_init(void)
 {
 	static thread_call_t start;
@@ -1376,8 +1629,8 @@ lynx_wifi_init(void)
 	if (!PE_parse_boot_argn("wifi", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}
-	if (steps > 4) {
-		steps = 4;
+	if (steps > 5) {
+		steps = 5;
 	}
 	PE_parse_boot_argn("wifi_delay", &delay_s, sizeof(delay_s));
 	if (delay_s > 120) {
@@ -1386,6 +1639,6 @@ lynx_wifi_init(void)
 	start = thread_call_allocate(lynx_wifi_call, NULL);
 	clock_interval_to_deadline(delay_s, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(start, deadline);
+	lynx_tlog("lynx_wifi: probe scheduled, %u steps after %u s\n", steps, delay_s);
 }
 
-STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lynx_wifi_init);

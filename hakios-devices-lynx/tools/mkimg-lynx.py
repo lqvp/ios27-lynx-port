@@ -4,7 +4,7 @@ optional LYNXPAY1(GSPE) at Image+0x200000. Keeps the stock 64 MiB AVB container 
 Host-only; never touches a device."""
 import argparse, pathlib, struct, subprocess, sys, tempfile, zlib
 LOADER_OFF, PAYLOAD_OFF, TEXT_END = 0x10000, 0x200000, 0x21b0000
-a = argparse.ArgumentParser(); a.add_argument('stock_boot'); a.add_argument('raw_kernel'); a.add_argument('loader'); a.add_argument('out'); a.add_argument('--gspe'); a.add_argument('--rd'); a.add_argument('--cmd', default='')
+a = argparse.ArgumentParser(); a.add_argument('stock_boot'); a.add_argument('raw_kernel'); a.add_argument('loader'); a.add_argument('out'); a.add_argument('--gspe'); a.add_argument('--rd'); a.add_argument('--cmd', default=''); a.add_argument('--extend', action='store_true')
 a = a.parse_args()
 stock = pathlib.Path(a.stock_boot).read_bytes(); raw = pathlib.Path(a.raw_kernel).read_bytes(); ld = pathlib.Path(a.loader).read_bytes()
 if raw[:2] != b'MZ' or raw[56:60] != b'ARMd': sys.exit('not an arm64 Image')
@@ -33,8 +33,19 @@ with tempfile.TemporaryDirectory() as t:
     c = lz.read_bytes()
 vb = (4096 + struct.unpack_from('<I', stock, 8)[0] + 4095) // 4096 * 4096
 if stock[vb:vb + 4] != b'AVB0' or stock[-64:-60] != b'AVBf': sys.exit('stock AVB layout not found')
-if 4096 + len(c) > vb: sys.exit(f'kernel overruns vbmeta by {4096 + len(c) - vb} bytes')
-img = bytearray(stock); struct.pack_into('<I', img, 8, len(c)); img[4096:vb] = bytes(vb - 4096); img[4096:4096 + len(c)] = c
-assert img[vb:] == stock[vb:]
+if 4096 + len(c) > vb and not a.extend: sys.exit(f'kernel overruns vbmeta by {4096 + len(c) - vb} bytes (or use --extend)')
+if 4096 + len(c) > vb:
+    # fastboot boot runs from RAM and the bootloader is unlocked, so the stock partition's 64 MiB boundary is not a
+    # hard limit here: move the stock AVB container tail behind the larger kernel instead of discarding it.
+    vb2 = (4096 + len(c) + 4095) // 4096 * 4096
+    img = bytearray(stock[:4096] + c + bytes(vb2 - 4096 - len(c)) + stock[vb:])
+    struct.pack_into('<I', img, 8, len(c))
+    free = -1
+else:
+    vb2 = vb
+    img = bytearray(stock); struct.pack_into('<I', img, 8, len(c)); img[4096:vb] = bytes(vb - 4096); img[4096:4096 + len(c)] = c
+    free = vb - 4096 - len(c)
+assert img[vb2:] == stock[vb:]
 with open(a.out, 'xb') as f: f.write(img)
-print(f'OK {a.out}: loader {len(ld)}B @0x10000, payload {"none" if not a.gspe else hex(len(g))} @0x200000, lz4 {len(c)}B, free {vb-4096-len(c)}B')
+extra = f', extended boot image {len(img)}B' if vb2 != vb else ''
+print(f'OK {a.out}: loader {len(ld)}B @0x10000, payload {"none" if not a.gspe else hex(len(g))} @0x200000, lz4 {len(c)}B, free {free}B{extra}')
