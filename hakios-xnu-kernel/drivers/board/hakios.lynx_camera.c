@@ -577,6 +577,25 @@ mclk_pinmux_on(const struct mclk_info *m)
 	rmw(pins + m->bank + 12, 0xfu, 1u);               /* the device tree's drive strength 1 */
 	rmw(pins + m->bank, 0xfu, 0x2u);                /* pin 0, function 2: the clock */
 	lynx_tlog("lynx_cam: mclk pinmux on: con 0x%x dat 0x%x (want fn2 in low nibble)\n", rd(pins + m->bank), rd(pins + m->bank + 4));
+	/* Clock presence test: flip the pad to gpio input briefly and count DAT
+	 * transitions over a fixed sample loop. Any toggling means the clock
+	 * reaches the pad; a flat line means it never leaves the CMU. */
+	if (m == &mclk_main) {
+		uint32_t save = rd(pins + m->bank);
+		wr(pins + m->bank, (save & ~0xfu) | 1u);          /* function 1 = gpio input */
+		delay_for_interval(20, NSEC_PER_USEC);
+		uint32_t prev = (rd(pins + m->bank + 4) & 1u), trans = 0, ones = 0;
+		for (unsigned i = 0; i < 20000; i++) {
+			uint32_t v = rd(pins + m->bank + 4) & 1u;
+			if (v != prev) {
+				trans++;
+				prev = v;
+			}
+			ones += v;
+		}
+		wr(pins + m->bank, save);
+		lynx_tlog("lynx_cam: MCLK PINSAMPLE trans %u ones %u of 20000 (toggling means clock reaches the pad)\n", trans, ones);
+	}
 }
 
 static void
@@ -2070,16 +2089,45 @@ cam_capture_front(void)
 		 * pad drive. The sensor frame counter is the verdict. */
 		uint32_t save_qch = rd(cmu + cam_s->mclk->qch);
 		uint32_t save_pin = rd(pins + cam_s->mclk->bank);
-		static const uint32_t qv[] = { 1, 3, 0, 2 };
-		for (unsigned t = 0; t < sizeof(qv) / sizeof(qv[0]); t++) {
-			uint8_t x0 = 0, x1 = 0;
-			wr(cmu + cam_s->mclk->qch, qv[t]);
-			delay_for_interval(20, NSEC_PER_MSEC);
-			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x0, 1);
-			delay_for_interval(150, NSEC_PER_MSEC);
-			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x1, 1);
-			lynx_tlog("lynx_camcap: CLKTRIAL qch %x -> fc %02x/%02x%s\n", qv[t], x0, x1, x0 != x1 ? " MOVED" : "");
-			wr(cmu + cam_s->mclk->qch, save_qch);
+		/* Full sweep: gate bits x qch bits. CG_VAL/MANUAL polarity is unverified
+		 * (boot reads 0x200000) so try every combination with a 400 ms window -
+		 * at 15 fps a working clock moves the frame counter by ~6. */
+		static const uint32_t gates[] = { 0x300000, 0x200000, 0x100000, 0x0, 0x10300000 };
+		static const uint32_t qv[] = { 3, 1, 2, 0 };
+		uint32_t save_gate = rd(cmu + cam_s->mclk->gate);
+		for (unsigned g = 0; g < sizeof(gates) / sizeof(gates[0]); g++) {
+			for (unsigned t = 0; t < sizeof(qv) / sizeof(qv[0]); t++) {
+				uint8_t x0 = 0, x1 = 0;
+				wr(cmu + cam_s->mclk->gate, gates[g]);
+				wr(cmu + cam_s->mclk->qch, qv[t]);
+				delay_for_interval(100, NSEC_PER_MSEC);
+				(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x0, 1);
+				delay_for_interval(400, NSEC_PER_MSEC);
+				(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x1, 1);
+				lynx_tlog("lynx_camcap: CLKTRIAL gate %x qch %x -> fc %02x/%02x%s\n",
+				    gates[g], qv[t], x0, x1, x0 != x1 ? " MOVED" : "");
+			}
+		}
+		wr(cmu + cam_s->mclk->gate, save_gate);
+		wr(cmu + cam_s->mclk->qch, save_qch);
+		/* The gs201 vclk LUT proves stock's mux select is 3 (PLL_SHARED2_DIV2,
+		 * 400 MHz), not oscclk. Sweep the divider around 400/26=15.4. */
+		{
+			uint32_t save_mux = rd(cmu + cam_s->mclk->mux);
+			uint32_t save_div = rd(cmu + cam_s->mclk->div);
+			for (uint32_t d = 13; d <= 18; d++) {
+				uint8_t x0 = 0, x1 = 0;
+				rmw(cmu + cam_s->mclk->mux, 7u, 3u);
+				rmw(cmu + cam_s->mclk->div, 0x1fu, d);
+				delay_for_interval(100, NSEC_PER_MSEC);
+				(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x0, 1);
+				delay_for_interval(400, NSEC_PER_MSEC);
+				(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &x1, 1);
+				lynx_tlog("lynx_camcap: CLKTRIAL mux3 div %u -> fc %02x/%02x%s\n",
+				    d, x0, x1, x0 != x1 ? " MOVED" : "");
+			}
+			wr(cmu + cam_s->mclk->mux, save_mux);
+			wr(cmu + cam_s->mclk->div, save_div);
 		}
 		{
 			uint8_t x0 = 0, x1 = 0;
