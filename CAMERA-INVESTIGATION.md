@@ -141,3 +141,35 @@ Recovered truth:
 - exact receiver sequence documented in the driver comments
 - frame mode 2312x1304, stride 0x1400, fmt 0x1e
 - replay blob regenerated: 372 entries, 3-byte big-endian format
+
+## 2026-12-20: clock chain forensics - the QCH write value
+
+The stock clk framework trace proves the CIS clock setup is only:
+clk_enable(CIS_CLKn), clk_set_rate(24MHz), clk_enable(GATE_DFTMUX_CMU_CIS_CLKn).
+No PLL is ever touched. The DFTMUX "gate" is implemented by the QCH register
+(DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLKn at CMU_TOP+0x3004+n*4). The Google clk
+driver (clk-gs201-google.c) gives these vclks the VCLK_QCH_DIS flag, which
+calls cal_qch_init(id, 0) -> ra_set_qch(id, en=0, req=0, 0): ENABLE and
+CLOCK_REQ bits clear, and IGNORE_FORCE_PM_EN (bit2) SET. The stock value is
+therefore 0x4, not 0x2/0x3. With bits 0/1 clear and no ignore bit, the clock
+output is power-managed off - nothing reaches the pad, the sensor runs on
+its fallback oscillator at ~2fps instead of 15fps, and the receiver stays
+silent. The earlier 0x2/0x3 values and the rmw mask of 3 (which could never
+write bit2) were both wrong.
+
+Additional facts established this round:
+- debugfs clk_rate on stock reads exactly 26000000, but the sensor's EXCK
+  register (0x1893) decodes as freq*256 = 24.574 MHz ~= oscclk 24.576 MHz,
+  so the framework's recalculated 26 MHz is at best approximate; the pad
+  clock chain is oscclk -> mux sel? -> div -> GATE_CLKCMU -> DFTMUX QCH -> pad.
+- The vclk LUT selects mux parent 3 (PLL_SHARED2_DIV2, 400MHz) for the cis
+  clkcmu mux, but the shared PLLs are off in the hakios boot chain. Note
+  oscclk-direct is what EXCK implies the sensor expects.
+- Pin transition sampling MUST keep the pin in function mode (fn2): the
+  clock only drives the pad in function mode, so the input-mode sampling
+  used in earlier tests measured a floating pad and was meaningless.
+  Positive control (manually toggling the pad as a gpio output) shows
+  19999/20000 transitions, validating the DAT read path itself.
+- The shared PLLs read disabled (con3 bit31=0) in the hakios boot chain;
+  trying to enable PLL_SHARED2 or clear CMU_TOP_CONTROLLER_OPTION wedges
+  the running system. Do not touch shared PLLs at runtime.
