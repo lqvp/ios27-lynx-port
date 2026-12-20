@@ -100,3 +100,30 @@ All software-visible state verified. Remaining hypotheses require either
 hardware measurement or new information (e.g. a working reference implementation,
 the imx787 datasheet, or Qualcomm/Samsung-internal documentation). The driver
 and full tooling are committed; the investigation can resume from this document.
+
+## 2026-12-20 breakthrough: everything is public, no binary RE needed
+- lwis driver full source (kernel/google-modules/lwis, lynx branches exist)
+- phy-exynos-mipi.c in the gs201 kernel tree = the dcphy lane manual
+- device/google/lynx-kernel ships boot.img/dtb.img/dtbo.img + all modules -
+  the dtbo decompiles to exact sensor power sequences/clock rates/pinmux
+- vendor image camera HAL apex extracted (liblyric_hwl.so 19MB) for table RE if needed
+
+## Fatal bugs found from the dtbo truth and fixed in the driver
+1. power order: rails,reset release,mclk pinmux LAST (we had clock first)
+2. mclk = exactly 24.0MHz (clock-rates 0x16e3600)
+3. phy lane values were capture pollution; rewritten from the manual
+   (0504_0002): disable-all, 200us, bias, clock lane csis1+0x200, data lanes
+   +0x000/0x100/0x300/0x400, ANA_CON2=2/0x8282, ANA_CON3=0x600, ANA_CON7=0x40,
+   TIME_CON1=3, DESKEW_CON4=0x81a, per-lane enable LAST
+4. sysreg phy reset bit1 (link1) was never released - only bit4 (front)
+
+## lwis io entry layout (pack(4)) - correct decode for future captures
+stride 40: type+0, bid+4, offset+8(u64), val+16(u64), mask+24(modify)
+cmd: cmd_id+0, ret+4, next+8; io entries: num+16, ptr+20
+frida capture script ready at re/lwiscap.js - run on stock camera open when
+the relay is back to capture the TRUE link/ebuf/dma/phy io entries.
+
+## still open
+- exact SETTLE value (bootarg cam_settle, images prepared for 9/17/31)
+- lane count confirmation (4 assumed)
+- whether HAL writes anything beyond what the manual describes
