@@ -1,0 +1,166 @@
+# REPRODUCE — Pixel 7a (lynx) iOS 27.3 RAM-only port
+
+This document is written so that a fresh LLM session or a human can reproduce
+everything in this repository from scratch. Read it top to bottom once before
+running anything.
+
+## 0. What this is
+
+A RAM-only experimental boot of a Darwin/XNU 27.x kernel with iOS 27.3
+userspace on a Google Pixel 7a (`lynx`, Tensor G2 / gs201). Nothing is ever
+flashed: `fastboot boot` loads a custom boot image into RAM, the root
+filesystem is transferred over USB into RAM, and a reboot returns the phone
+to stock Android untouched.
+
+Working at the time of the snapshot: GPU/Metal compositor, panel display,
+touch, Wi-Fi (scan, WPA2, DHCP/DNS/TCP/HTTPS), Bluetooth scan, IMU sensors
+(via AoC/USF), backlight, battery reporting. Camera: receive chain is
+bit-exact with stock but the sensor produces no MIPI output — see
+CAMERA-INVESTIGATION.md for the full forensic record and the omamobile
+reference.
+
+## 1. What you need
+
+Hardware:
+- A Google Pixel 7a, bootloader unlocked, with an **already-rooted stock
+  Android** (Magisk/KernelSU) on it. The rooted Android is only needed for
+  stock-side analysis hooks (frida/kprobe captures); the port itself never
+  touches the Android install.
+- A Linux x86_64 machine (the "build VM") with USB access to the phone,
+  directly or through a relay machine.
+
+Software on the build machine:
+- LLVM/Clang 20 (for the kernel: `XNU_CLANG_DIR=/usr/lib/llvm-20/bin`)
+- Python 3, lz4, standard binutils
+- `adb` and `fastboot` (Android platform tools)
+- The original Pixel 7a factory firmware images (boot/init_boot/dtbo/etc.)
+  for the exact build on the phone — from
+  https://developers.google.com/android/images — these are inputs, not
+  redistributable, so they are NOT in this repo.
+- The iOS 27.3 root/system images (`root26-fwcur.apfs`,
+  `system27-metal*.apfs`) — also inputs, not redistributable.
+
+Repos in this snapshot:
+- `hakios-xnu-kernel/` — the kernel source (squashed). Full driver set in
+  `drivers/board/` (116 files: gpu/mali, wifi, bt, camera, sensors, touch…)
+- `hakios-devices-lynx/` — `lynxld/` bootloader, `tools/mkimg-lynx.py` image
+  packer, `tools/lynxrun.c` USB transfer tool, `tools/check-gspe.py`
+- `hakios-gs201/` — GSPE packaging (`gsloader/mkpe-manifest.py`)
+- `re/` — reverse-engineering notes and captures (frida scripts, kprobe
+  capture tooling, omamobile reference notes)
+
+## 2. Build pipeline (build machine)
+
+```sh
+# 1. Kernel — produces mach.development.bcm2837 (the kernel object)
+cd hakios-xnu-kernel
+XNU_CLANG_DIR=/usr/lib/llvm-20/bin make kernel
+
+# 2. GSPE package — wraps the kernel for the loader
+python3 ../hakios-gs201/gsloader/mkpe-manifest.py \
+    < build/objects/mach.development.bcm2837 > kernel-hwNNN.gspe
+
+# 3. lynxld bootloader
+cd ../hakios-devices-lynx/lynxld && ./build.sh   # produces lynxld-15-current.bin
+
+# 4. Boot image packing (in a staging dir with the firmware inputs):
+python3 ../hakios-devices-lynx/tools/mkimg-lynx.py \
+    boot_b-current.img \          # stock boot_b.img as the container
+    /path/to/pixel7a-firmware/Image \  # stock kernel Image (for DTB etc.)
+    lynxld-15-current.bin \
+    my-output.img \
+    --gspe kernel-hwNNN.gspe \
+    --rd root26-fwcur.apfs \
+    --cmd "hakios_kver=2.3.4-hakios-darwin27.3-gs201-lynx epoch=$(date +%s) \
+gpu=1 wifi=1 adsp=1 battmgr=1 sound=0 cam=0 backlight=1 lynx_touch=1 \
+lynx_battery=1 lynx_bt=1 lynx_camcap=0 cam_sensor=1 keep_words=lynx,cam" \
+    --extend
+```
+
+Notes:
+- `mkimg-lynx.py` refuses to overwrite an existing output file — remove or
+  rename first.
+- The boot flags control which subsystems initialize. `cam=0`/`lynx_camcap=0`
+  disable camera capture; `cam_sensor=1` keeps the sensor probe diagnostics.
+- ALWAYS use `rsync` (not `scp`) to copy the ~69 MB image to the machine
+  attached to the phone — `scp` truncated a transfer once and the failure
+  mode was silent corruption.
+
+## 3. Running a test boot (machine attached to the phone)
+
+```sh
+adb reboot bootloader
+./run-hw-test.sh ./my-output.img out-mytest    # ~5-6 minutes total
+```
+
+`run-hw-test.sh` (lives next to the images on the relay, sources in
+`hakios-devices-lynx/tools/lynxrun.c`) does: `fastboot boot` the image, then
+stream the ~4.5 GB system image over the USB gadget into RAM at ~37 MB/s,
+then collect `kernel.log` and `fb.raw` after the run. Never kill the transfer
+mid-stream — the loader state machine wedges and you get to long-press power.
+
+Afterwards the phone reboots into stock Android by itself (or with
+`loader_return_after=0` images you long-press power).
+
+## 4. Verifying each feature — what "working" means and what to grep
+
+All verification is from `out-*/kernel.log` lines. Quick reference:
+
+- **Kernel boot**: `xnu` version banner, root filesystem mount, `init` start
+- **Display**: compositor frame counts; `fb.raw` is a raw framebuffer dump
+  you can view with any raw-image viewer (1080x2400 RGBA)
+- **GPU/Metal**: `mtl27test` PASS lines, compositor GPU-wait averages,
+  "frames" counters with zero deadline misses
+- **Wi-Fi**: `net_test:` lines (DNS/TCP/HTTPS results),
+  `the network is joined`, TX/RX frame counters, absence of tx stalls
+- **Bluetooth**: advertising report counts after a passive scan
+- **IMU/sensors**: compact sample counts (14k+ in a minutes-long run),
+  face-up/face-down accelerometer classification, proximity events
+- **Touch**: input event lines when the screen is touched during the run
+- **Camera**: see CAMERA-INVESTIGATION.md — the grep patterns and their
+  meanings are documented there (fc counter, lane activity, sysreg bits)
+
+## 5. Stock-side analysis (rooted Android hooks)
+
+The stock Android on the phone is a measurement instrument. Techniques used,
+all documented with scripts in `re/`:
+
+- **kprobe mmio/i2c capture**: the kernel's built-in tracepoints
+  (`i2c_write`/`i2c_read`) plus a custom kprobe on
+  `lwis_ioreg_register_io` capture every camera register write. Correct
+  kprobe syntax and the capture scripts are in CAMERA-INVESTIGATION.md.
+- **Boot-time capture**: a KernelSU `post-fs-data.d` script starts tracing
+  before the camera HAL initializes — this is how the first-ever-boot link
+  configuration question was answered (it is written once and retained).
+- **Live register readback**: `/dev/lwis-*` ioctls from userspace (the
+  `lwprobe`/`sensscan` tools) read camera block registers while stock is
+  streaming — this is how bit-exactness of our implementation was proven.
+- **frida hooks**: `re/lwiscap.js` hooks the camera HAL's io submission.
+
+CRITICAL gotcha learned the hard way: after each phone reboot, `adb` on the
+host often needs `adb kill-server; adb start-server` and up to ~2 minutes
+before the device reappears.
+
+## 6. Key documents to read before modifying anything
+
+1. `CAMERA-INVESTIGATION.md` — the full camera forensic record, including
+   every dead end (so you don't re-test them), the omamobile reference
+   analysis, and the final software-limit conclusion.
+2. `README.md` — image inventory, run commands, verified feature list,
+   the Wi-Fi DMA-pool overlap warning.
+3. `SNAPSHOT.md` — repo layout and state summary.
+4. `re/CAMERA-RE-SOURCES.md` — index of reverse-engineering source material.
+
+## 7. Hard safety rules (learned from painful wedges)
+
+- NEVER `fastboot flash` anything. RAM-only.
+- NEVER kill `lynxrun` during a transfer.
+- NEVER touch shared PLLs or clear `CMU_TOP_CONTROLLER_OPTION` bits the
+  wrong direction at runtime — instant kernel wedge, power-button recovery.
+- NEVER clear the phy isolation bit — same.
+- The camera QCH value must be 0x6 (CLOCK_REQ | IGNORE_FORCE_PM_EN) with
+  rmw mask 7, and the clock chain needs ~200 ms to settle before sensor
+  power-up. These two facts cost days to find; they are in the driver.
+- Read camera-block registers only when the block is powered and clocked,
+  one register per access on first probe — reading an unpowered gs201
+  block aborts the SoC.

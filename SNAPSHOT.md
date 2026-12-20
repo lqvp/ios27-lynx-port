@@ -12,4 +12,6 @@ Full history is in the session VM. Working state:
 - Wi-Fi: scan + WPA2 + DHCP/DNS/TCP/HTTPS working (dma pool fix)
 - BT: scan working
 - Sensors: USF + CoreMotion validated end-to-end
-- Camera: receive chain verified bit-identical to stock, sensor produces no frames (MCLK/ordering open)
+- Camera: receive chain verified bit-identical to stock; sensor streams internally at 30fps after the QCH/CMU clock fix but produces no MIPI lane output — software-visible causes exhausted, see CAMERA-INVESTIGATION.md for the full forensic record, every dead end, and the omamobile cross-reference
+
+Read REPRODUCE.md first if you are picking this up fresh — it is the step-by-step reproduction guide.

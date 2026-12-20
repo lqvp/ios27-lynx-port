@@ -1044,6 +1044,11 @@ sensor_power(const struct sensor_info *s, bool on)
 		 * stable for milliseconds. Sony sensors need XCLK present before XCLR releases;
 		 * feeding it only afterwards leaves the sensor clocked wrong forever. */
 		mclk_on(s->mclk);
+		/* XCLR must be driven low BEFORE the rails ramp and held there, so the
+		 * sensor's internal power-on reset runs with the reset asserted. On stock
+		 * the pin is low from the previous power-down; in a fresh xnu boot its
+		 * state is undefined without this. */
+		reset_line(s->bus, s->reset_pin, false);
 		delay_for_interval(1, NSEC_PER_MSEC);
 		if (!camio_rail(true)) {
 			return false;
@@ -1499,7 +1504,7 @@ cam_phy_lane_stock(vm_offset_t lane)
 	wr(lane + 0x1c, 0x200);
 	wr(lane + 0x20, 0x638);
 	wr(lane + 0x24, 0x40);
-	wr(lane + 0x30, 0x9);        /* stock: two modifies whose net effect is settle 9 (the second clears the clk_sel bit, not the settle field) */
+	wr(lane + 0x30, 0x9);
 	wr(lane + 0x34, 0x32);
 	wr(lane + 0x64, 0x1503);
 	wr(lane + 0x68, 0x32);
@@ -1843,15 +1848,10 @@ cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64
 	wr(sysreg + 0x430, 1);
 	wr(sysreg + 0x40c, 0);
 	wr(sysreg + 0x488, 1u << (8 + link_id));   /* stock truth: exactly 0x200 for link 1 - the bit-9 position, nothing else */
-	/* Stock's cold-open ebuf program for the streaming link. */
-	wr(ebuf + 0x00, 2);
-	wr(ebuf + 0x04, 2);
-	wr(ebuf + 0x24, (FRAME_H << 16) | 0x242);
-	wr(ebuf + 0x28, ((FRAME_H / 4) << 16) | 0x242);           /* truth: second plane is quarter height */
-	wr(ebuf + 0x18, 0x2c);
-	wr(ebuf + 0x14, 1);
-	wr(ebuf + 0x1c, 0x42);
-	wr(ebuf + 0x20, 0);
+	/* omamobile's gs201 camera bring-up found that programming the EBUF as stock
+	 * does stalls the stream before the first frame start; bypassing it (control
+	 * bit 0) is what works. Test the bypass. */
+	wr(ebuf + 0x00, 1);
 
 	wr(dma + 0x14, 1);
 	wr(dma + 0x08, 1);
@@ -2048,6 +2048,8 @@ cam_capture_front(void)
 	}
 	if (bootarg_cam_streamfirst) {
 		/* Alternate Sony ordering: assert streaming before the mode table. */
+		/* Stock configures the phy ~24 ms before stream-on; replicate the cadence. */
+		delay_for_interval(24, NSEC_PER_MSEC);
 		if (!hsi2c_write16v8(SENSOR_ADDR, 0x0100, 1)) {
 			lynx_tlog("lynx_camcap: early stream write failed\n");
 		}
