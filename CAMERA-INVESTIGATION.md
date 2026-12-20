@@ -313,3 +313,11 @@ Reconciliation with everything measured before:
 cam-cphy image: kernel with the DVFS-533 + INT_SRC fixes, otherwise the
 verified stock-transcribed implementation. Verdict by link lane activity /
 frame counters.
+
+### Additional candidates being tested (2026-12-21 late)
+- phy lanes-off + 200 us before programming (reference driver ordering)
+- SC mux pixel routing: omamobile found an SC_CONx at 0 passes frame/line
+  syncs but NO pixel data; the capture transcription had SC_CON1=0. Fixed to
+  carry the link id (1 for link1). NOTE the interpretation is uncertain: the
+  other muxes sit at 7 (nonzero) which by omamobile's rule already passes
+  pixels, so this may be a no-op either way — the test distinguishes.
