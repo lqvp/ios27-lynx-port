@@ -52,13 +52,18 @@ Repos in this snapshot:
 ## 2. Build pipeline (build machine)
 
 ```sh
-# 1. Kernel — produces mach.development.bcm2837 (the kernel object)
+# 1. Kernel — produces ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837
+#    (the assembled tree is a sibling directory made by kernel/assemble.sh)
 cd hakios-xnu-kernel
 XNU_CLANG_DIR=/usr/lib/llvm-20/bin make kernel
+# NOTE: kernel/assemble.sh auto-fetches Apple's xnu source (public:
+# github.com/apple-oss-distributions/xnu tag xnu-12377.121.6) and applies
+# the in-tree patches — no other kernel inputs are needed. Network required
+# on first build.
 
 # 2. GSPE package — wraps the kernel for the loader
 python3 ../hakios-gs201/gsloader/mkpe-manifest.py \
-    < build/objects/mach.development.bcm2837 > kernel-hwNNN.gspe
+    < ../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837 > kernel-hwNNN.gspe
 
 # 3. lynxld bootloader
 cd ../hakios-devices-lynx/lynxld && ./build.sh   # produces lynxld-15-current.bin
