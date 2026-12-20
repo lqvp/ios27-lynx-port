@@ -478,18 +478,33 @@ spare_pll_26m(void)
 	if (spare_pll_ready) {
 		return;
 	}
-	wr(cmu + 0x24c, (101u << 16) | (1u << 8) | 3u);         /* CON3: mdiv 101 pdiv 1 sdiv 3 */
-	wr(cmu + 0x250, 36864u);                                 /* CON4: kdiv = 0.5625 x 65536 */
-	wr(cmu + 0x240, (1u << 31) | (1u << 4));                 /* CON0: enable + PLL output mux */
-	for (int i = 0; i < 2000; i++) {
-		if (rd(cmu + 0x240) & (1u << 29)) {
+	/* pll0518x enable is CON3 bit31 and STABLE is CON3 bit29 - CON0 only has the
+	 * output mux select (bit4) and MUX_BUSY (bit16). The earlier writes targeted
+	 * CON0 which is why the PLL never locked. */
+	/* mdiv84/pdiv2/sdiv2/kdiv41643: VCO = 24.576x(84+0.6354)/2 = 1040 MHz (the
+	 * pll0518x VCO range is 600-1200, the earlier 2496 MHz target could never
+	 * lock). fout = 260 MHz, the CIS divider /10 gives exactly 26 MHz.
+	 * Sequence: locktime first, then MPS with hardware lock detect, then
+	 * enable, wait, then the output mux - the STABLE bit only works with
+	 * USE_HW_LOCK_DET (CON3 bit28) set. */
+	/* con1 reads 0x10000001 at boot: AUTO_PLL_CTRL + automatic clock gating keep
+	 * the PLL off no matter what CON3 says. Force manual control first. */
+	wr(cmu + 0x244, 2u);                                     /* CON1: MANUAL_PLL_CTRL, no auto */
+	wr(cmu + 0x14, 3000u);                                   /* PLL_LOCKTIME: 3000 fin cycles */
+	wr(cmu + 0x24c, (1u << 28) | (84u << 16) | (2u << 8) | 2u); /* CON3: hw lock det + mdiv 84 pdiv 2 sdiv 2 */
+	rmw(cmu + 0x250, 0xffffu, 41643u);                       /* CON4: kdiv = 0.6354 x 65536 */
+	rmw(cmu + 0x24c, 1u << 31, 1u << 31);                    /* CON3: enable */
+	delay_for_interval(100, NSEC_PER_USEC);
+	for (int i = 0; i < 5000; i++) {
+		if (rd(cmu + 0x24c) & (1u << 29)) {
 			break;
 		}
 		delay_for_interval(1, NSEC_PER_USEC);
 	}
-	lynx_tlog("lynx_cam: pll_spare con0 0x%x con3 0x%x con4 0x%x lock %s\n",
-	    rd(cmu + 0x240), rd(cmu + 0x24c), rd(cmu + 0x250),
-	    (rd(cmu + 0x240) & (1u << 29)) ? "yes" : "NO");
+	wr(cmu + 0x240, 1u << 4);                                /* CON0: select the PLL output */
+	lynx_tlog("lynx_cam: pll_spare con0 0x%x con1 0x%x con3 0x%x con4 0x%x lock %s\n",
+	    rd(cmu + 0x240), rd(cmu + 0x244), rd(cmu + 0x24c), rd(cmu + 0x250),
+	    (rd(cmu + 0x24c) & (1u << 29)) ? "yes" : "NO");
 	spare_pll_ready = true;
 }
 
@@ -507,7 +522,7 @@ static void
 mclk_on(const struct mclk_info *m)
 {
 	uint32_t qch_before = rd(cmu + m->qch), gate_before = rd(cmu + m->gate);
-	uint32_t gate = 3u << 20, qch = 2u;
+	uint32_t gate = 3u << 20, qch = 3u;
 
 	/* lynx_cam=6 probes four interpretations of the QCH/gate bits in one boot.
 	 * Variant 0 is the original guess. Variant 1 enables the QCH itself (bit 0),
@@ -526,6 +541,10 @@ mclk_on(const struct mclk_info *m)
 	 * same as the shared PLLs), and selecting it kills the sensor clock mid-init.
 	 * oscclk/1 at 24.576 MHz it is; the frequency-precision theory was already
 	 * disproven by the shared2 26.6 MHz test. */
+	/* The clk trace proves stock never touches any PLL for the CIS clocks and
+	 * leaves the boot-time mux/div alone: the only operations are clk_enable
+	 * (gate) and the DFTMUX enable, which is bit0 ENABLE of the QCH - our
+	 * 0x2 was CLOCK_REQ only, meaning the mclk was gated off entirely. */
 	rmw(cmu + m->mux, 7u, mclk_mux_sel);
 	rmw(cmu + m->div, 0x1fu, mclk_div_sel);
 	rmw(cmu + m->gate, (1u << 28) | (3u << 20), gate);
@@ -557,6 +576,7 @@ mclk_pinmux_on(const struct mclk_info *m)
 	rmw(pins + m->bank + 8, 0xfu, 0);                 /* pull none */
 	rmw(pins + m->bank + 12, 0xfu, 1u);               /* the device tree's drive strength 1 */
 	rmw(pins + m->bank, 0xfu, 0x2u);                /* pin 0, function 2: the clock */
+	lynx_tlog("lynx_cam: mclk pinmux on: con 0x%x dat 0x%x (want fn2 in low nibble)\n", rd(pins + m->bank), rd(pins + m->bank + 4));
 }
 
 static void
@@ -1257,6 +1277,17 @@ cam_replay_stock(void)
 		done++;
 	}
 	lynx_tlog("lynx_camcap: stock sequence replayed: %u writes\n", done);
+	{
+		/* Verify the expanded batch landed: read back a few 0xccNN region regs.
+		 * If they mismatch, the batch is a window/FIFO write needing a real
+		 * single-transaction multi-byte write instead. */
+		static const uint16_t batch_regs[] = { 0xcc00, 0xcc10, 0xcd00, 0xd000, 0xdb00 };
+		for (unsigned i = 0; i < sizeof(batch_regs)/sizeof(batch_regs[0]); i++) {
+			uint8_t v = 0;
+			int ok = hsi2c_read16v8(SENSOR_ADDR, batch_regs[i], &v, 1);
+			lynx_tlog("lynx_camcap: batchreg %04x = %02x (ok %d)\n", batch_regs[i], v, ok);
+		}
+	}
 	return done != 0;
 }
 
@@ -1400,8 +1431,7 @@ cam_phy_lane_stock(vm_offset_t lane)
 	wr(lane + 0x1c, 0x200);
 	wr(lane + 0x20, 0x638);
 	wr(lane + 0x24, 0x40);
-	wr(lane + 0x30, 0x9);
-	wr(lane + 0x30, 0x0);
+	wr(lane + 0x30, 0x9);        /* stock: two modifies whose net effect is settle 9 (the second clears the clk_sel bit, not the settle field) */
 	wr(lane + 0x34, 0x32);
 	wr(lane + 0x64, 0x1503);
 	wr(lane + 0x68, 0x32);
@@ -1622,8 +1652,8 @@ cam_link_start(vm_offset_t link)
 	rmw(link + 0x04, 0, 2);                                      /* soft reset */
 	delay_for_interval(1000, NSEC_PER_USEC);
 	rmw(link + 0x690, 0, 1u << 23);
-	wr(link + 0x14, ~0u);
-	wr(link + 0x1c, ~0u);
+	wr(link + 0x14, 0);
+	wr(link + 0x1c, 0);
 	if (cam_s == &sensors[0]) {
 		/* The sensor now runs the captured retail mode; the link channel setup
 		 * comes from the same capture: three real channels, RAW10 interleaved. */
@@ -1738,7 +1768,7 @@ cam_route_and_wdma(vm_offset_t sysreg, vm_offset_t ebuf, vm_offset_t dma, uint64
 	wr(sysreg + 0x414, 0);
 	wr(sysreg + 0x430, 1);
 	wr(sysreg + 0x40c, 0);
-	rmw(sysreg + 0x488, 0, (1u << (8 + link_id)) | (1u << link_id));   /* stock: 0x200 for the main on link 1; both positions, cheap insurance */
+	wr(sysreg + 0x488, 1u << (8 + link_id));   /* stock truth: exactly 0x200 for link 1 - the bit-9 position, nothing else */
 	/* Stock's cold-open ebuf program for the streaming link. */
 	wr(ebuf + 0x00, 2);
 	wr(ebuf + 0x04, 2);
