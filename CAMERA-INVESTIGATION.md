@@ -219,3 +219,21 @@ scales with xclk (div1 halves it) and that PLL_SHARED2 is actually running at
 - phy lane status registers read 0 on both stock and xnu (not informative).
 - sysreg500 reads 0x2 on stock, 0x12 on xnu (extra bit4 = front phy reset,
   believed harmless).
+
+## 2026-12-20 late evening — exhaustive elimination complete
+
+### Experiments run and eliminated (all verified by hardware test)
+- XCLR low-before-power proper reset pulse: NO CHANGE
+- Continuous per-frame exposure commit cadence: NO CHANGE
+- Boot-capture phy values (0x5200-series, different lane-rate session) vs runtime truth values (0x1450-series): BOTH produce identical silence. The phy value difference is NOT the issue — stock live reads confirm 0x1450 in a working session, and we verified bit-exact.
+- xclk frequency proven correct by design-rate math (frame-length register tuning explains the 15/30fps difference, not xclk).
+
+### Boot capture full decode findings
+- The boot capture contains NO link-core config writes (cmn/ispcfg 0x20ac etc absent entirely) despite being a streaming session (0100=1 present at +119ms)
+- Link/interrupt setup at +20ms, phy config at +95ms, stream-on at +119ms
+- The link configuration path in stock is not visible in the lwis io trace — it is either written once and retained across sessions, or configured through a path the tracepoint doesn't capture
+- bid4-8 = the five csi links, bid9 = wdma/ebuf region, bid10 = dcphy, bid11 = csi sysreg
+
+### State
+Sensor streams internally at full rate in ALL configurations. Receiver verified bit-exact in all testable registers. Power rails correct voltages and sequence. The remaining difference is in: exact ms-granularity power-up timing, or a non-register-visible analog/electrical domain. The output silence is total — nothing ever reaches the phy lanes.
+
