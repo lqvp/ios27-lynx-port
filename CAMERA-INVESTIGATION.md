@@ -258,3 +258,58 @@ Every register-level item omamobile documents is verified in our implementation.
 
 ### Reproduction path for a future investigator
 Everything needed is in this repo: the sensor replay blob, the capture tooling (kprobe scripts), the stock-comparison probes (lwprobe/sensrd), the kernel driver with all verified values, and this document. The next step would require either imx787 internal documentation, a logic analyzer on the MIPI lanes, or the Pixel 7a's exact power-up timing measured at the rail level.
+
+## 2026-12-21 — C-PHY: the structural correction (omamobile lynx-specific docs)
+
+After the "software limit" conclusion above, the omamobile tree turned out to
+contain **lynx-specific** camera documentation (`device/lynx/camera/README.md`
+plus `imx787.yaml`/`lenses.toml`) that contradicts one of our core assumptions:
+
+- **The lynx main IMX787 is C-PHY, three trios, on CSIS link 1** — not D-PHY
+  2-lane. (front/ultrawide IMX712 are D-PHY 4-lane on links 4/0)
+- Mode: **2312x1736** RAW10, 270° rotation, LC898129 focus driver (the i2c
+  0x24 companion chip seen in the captures), link freq 453.12 MHz
+- omamobile's `tools/extract-camera-data` supports `lynx-imx787` directly and
+  the extraction had already been run locally (re/camera-lynx-extract/:
+  lynx-imx787.bin + lynx-dcphy.bin + logs)
+
+Reconciliation with everything measured before:
+
+1. **The phy lane values were never wrong.** Decoding lynx-dcphy.bin's C-PHY
+   section gives EXACTLY the 0x1450-series lane values and the 0x10/0x110/
+   0x3223/0/0x40 bias block we already write — the DC-PHY is a combo phy and
+   the analog program is the same in both modes. The "0x1d00 = clock lane"
+   interpretation was wrong: for C-PHY there is no clock lane; 0x1c00/0x1d00/
+   0x1e00 are the three data trios (link 1 lane slots 1-3), and stock never
+   writing 0x1b00 is exactly consistent.
+2. **cmn 0x204e01 decodes as C-PHY correct**: CSI_EN + lane-field 2 (= 3
+   trios) + interleave 3 + f13 2 + **bit 21 CPHY**. The driver already wrote
+   it for the main sensor. The earlier "stock live readback cmn 0x4f01" was
+   almost certainly a link-confused read (0x4f01 is correct for the front
+   D-PHY 4-lane link, not the main).
+3. **The link resol 1304 height is NOT a bug**: the truth capture value
+   0x5180908 = (1304<<16)|2312 is what stock writes while streaming a
+   2312x1736 sensor mode — stock is self-consistent; resol is a receiver
+   window, not the sensor mode.
+4. **New fixes applied from the omamobile reference implementation
+   (gs201-csis.c / phy-gs201-mipi-dcphy-rx.c)**:
+   - CAM DVFS must be **533 MHz for a C-PHY link** (cam_khz_cphy=533000;
+     D-PHY needed 400) — we voted 400. FIXED.
+   - CSIS_INT_SRC0/1 are write-1-to-clear; reference writes ~0, we wrote 0
+     (a no-op). FIXED.
+   - Reference stream-on order (link soft reset, DBG bit23, ispcfg with
+     unused channels parked at VC15/DT 0x3f, LRTE spacers reset, UPD_SDW
+     shadow commit, PHY_CMN_CTRL 0x1f, cmn last) — all verified already
+     present in our implementation.
+   - omamobile M.1-M.4 evidence: with the right phy+link+DVFS the C-PHY
+     link counts 30fps BEFORE any sensor-side line tuning — so lane/frame
+     activity is the first expected signal. The later WDMA throughput fix
+     (line lengthening) matters only after frames arrive.
+5. Rate-dependent phy settle: at the sensor's ~906 Msps (link 453.12 MHz x2)
+   the extracted rate table gives LANE+0x30 = 0x9 — the same value the stock
+   transcription already writes.
+
+### Test in progress
+cam-cphy image: kernel with the DVFS-533 + INT_SRC fixes, otherwise the
+verified stock-transcribed implementation. Verdict by link lane activity /
+frame counters.

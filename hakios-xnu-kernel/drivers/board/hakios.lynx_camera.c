@@ -1731,8 +1731,8 @@ cam_link_start(vm_offset_t link)
 	rmw(link + 0x04, 0, 2);                                      /* soft reset */
 	delay_for_interval(1000, NSEC_PER_USEC);
 	rmw(link + 0x690, 0, 1u << 23);
-	wr(link + 0x14, 0);
-	wr(link + 0x1c, 0);
+	wr(link + 0x14, ~0u);                                   /* INT_SRC0/1 are write-1-to-clear (gs201-csis) */
+	wr(link + 0x1c, ~0u);
 	if (cam_s == &sensors[0]) {
 		/* The sensor now runs the captured retail mode; the link channel setup
 		 * comes from the same capture: three real channels, RAW10 interleaved. */
@@ -1922,9 +1922,12 @@ cam_dvfs_vote400(uint32_t old[2], int err[2])
 		err[i] = lynx_acpm_dvfs_get_rate(domains[i], &old[i], reply);
 		lynx_tlog("lynx_camcap: DVFS %s old %u kHz get err %d reply %x/%x/%x/%x\n",
 		    names[i], old[i], err[i], reply[0], reply[1], reply[2], reply[3]);
-		err[i] = lynx_acpm_dvfs_set_rate(domains[i], 400000u, reply);
-		lynx_tlog("lynx_camcap: DVFS %s -> 400 MHz err %d reply %x/%x/%x/%x\n",
-		    names[i], err[i], reply[0], reply[1], reply[2], reply[3]);
+		/* omamobile: a C-PHY link streams clean only with CAM at 533 MHz;
+		 * D-PHY needed 400. The main sensor is C-PHY. */
+		uint32_t want = domains[i] == 10 && cam_s == &sensors[0] ? 533000u : 400000u;
+		err[i] = lynx_acpm_dvfs_set_rate(domains[i], want, reply);
+		lynx_tlog("lynx_camcap: DVFS %s -> %u kHz err %d reply %x/%x/%x/%x\n",
+		    names[i], want, err[i], reply[0], reply[1], reply[2], reply[3]);
 	}
 }
 
