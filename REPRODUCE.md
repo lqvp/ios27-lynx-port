@@ -86,6 +86,34 @@ Notes:
   attached to the phone — `scp` truncated a transfer once and the failure
   mode was silent corruption.
 
+## 2.5 Boot-args reference (hard-won — do not guess these)
+
+The kernel drivers key off these boot-args. Getting them wrong silently
+disables subsystems (a wrong value cost a full verification cycle once):
+
+| Subsystem | Working values | Notes |
+|---|---|---|
+| Wi-Fi | `wifi=7 wifi_keep=1 wifi_delay=27 wifi_aspm=1` | `wifi` is a step count clamped at 7 — `wifi=1` powers the chip up and straight back off. The DMA pool overlap bug is fixed in the driver; do NOT pass `wifi_direct_pa` — the defaults are the safe verified ones. |
+| GPU (Mali) | `mali_keep=1 mali_hctl=1 starbite=1` | The GPU driver keys off `mali*` args, NOT `gpu=` (that one is the adreno/msm arg and does nothing on lynx). `mali_keep=1` runs the bring-up to step 6 and starts the LynxMaliGPU service. |
+| Sensors/AoC | `aoc=3` | Full AoC + USF sensor path |
+| Bluetooth | `lynx_bt=1` | H4BC transport + scan |
+| Touch/battery/backlight | `lynx_touch=1 lynx_battery=1 backlight=1 battmgr=1` | |
+| Camera (diagnostic only) | `cam_sensor=1` with `cam=0 lynx_camcap=0` | capture does not work — see CAMERA-INVESTIGATION.md |
+| Run length | `loader_return_after=600` | seconds of userspace before the kernel hands the phone back to the loader/Android. The lynxld binary bakes a small default (15 s) — far too short for Wi-Fi, which needs minutes for firmware load + join + net tests. |
+
+The loader (lynxld) prepends its own baked-in defaults
+(`debug=0x8 cpus=7 rd=md0 gpu=0 launchd_unsecure_cache=1 lynx_touch=1
+loader_return_after=15`) before the user cmdline, so duplicate keys happen.
+Treat the user-cmdline copy as the one that matters, but if a boot behaves
+as if an arg was ignored, check for a collision there first. Total user
+cmdline budget: 400 bytes.
+
+The canonical full-feature cmdline (used for the final verification image):
+
+```
+hakios_kver=2.3.4-hakios-darwin27.3-gs201-lynx epoch=<unixtime> wifi=7 wifi_keep=1 wifi_delay=27 wifi_aspm=1 mali_keep=1 mali_hctl=1 starbite=1 aoc=3 adsp=0 battmgr=1 sound=0 cam=0 backlight=1 lynx_touch=1 lynx_battery=1 lynx_bt=1 loader_return_after=600 keep_words=lynx,cam
+```
+
 ## 3. Running a test boot (machine attached to the phone)
 
 ```sh
