@@ -546,9 +546,9 @@ static void
 mclk_on(const struct mclk_info *m)
 {
 	uint32_t qch_before = rd(cmu + m->qch), gate_before = rd(cmu + m->gate);
-	uint32_t gate = 3u << 20, qch = 3u;
+	uint32_t gate = 3u << 20, qch = 4u;
 
-	/* lynx_cam=6 probes four interpretations of the QCH/gate bits in one boot.
+	/* QCH truth: stock writes 0x4 (IGNORE_FORCE_PM_EN only) - the clock then ignores power management and always passes. ENABLE/CLOCK_REQ bits are for the request-driven path which stays idle in xnu. lynx_cam=6 probes four interpretations of the QCH/gate bits in one boot.
 	 * Variant 0 is the original guess. Variant 1 enables the QCH itself (bit 0),
 	 * variant 2 also requests its clock (bit 1), and variant 3 uses only the
 	 * upstream clock framework's CG_VAL bit in the gate register. */
@@ -582,7 +582,7 @@ mclk_on(const struct mclk_info *m)
 		lynx_tlog("lynx_cam: mclk switched to PLL parent: mux %x div %x\n",
 		    rd(cmu + m->mux), rd(cmu + m->div));
 	}   /* manual gate, HWACG off, value on */
-	rmw(cmu + m->qch, 3u, qch);
+	rmw(cmu + m->qch, 7u, qch);
 	lynx_tlog("lynx_cam: mclk mode %u mux 0x%x div 0x%x gate 0x%x->0x%x qch 0x%x->0x%x pincon 0x%x dbgmux 0x%x dbgdiv 0x%x\n", mclk_variant,
 	    rd(cmu + m->mux), rd(cmu + m->div), gate_before, rd(cmu + m->gate), qch_before, rd(cmu + m->qch), rd(pins + m->bank),
 	    rd(cmu + m->mux + 0x4000), rd(cmu + m->div + 0x4000));
@@ -2158,6 +2158,21 @@ cam_capture_front(void)
 		(void)sensor_power(cam_s, false);
 		return;
 	}
+	/* Stock commits one exposure cycle ~9 ms AFTER stream-on, every frame
+	 * thereafter: group hold, exposure/gain, 0x3100, release. The sensor may
+	 * need this first commit to actually start the readout. */
+	delay_for_interval(9, NSEC_PER_MSEC);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 1);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x020e, 1);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x020f, 0);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0204, 0);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0205, 0xe7);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0202, 2);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0203, 0xe4);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0340, 0xf);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0341, 0x38);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x3100, 0);
+	(void)hsi2c_write16v8(SENSOR_ADDR, 0x0104, 0);
 	{
 		uint8_t stream = 0;
 		bool stream_ok = hsi2c_read16v8(SENSOR_ADDR, 0x0100, &stream, 1);
@@ -2186,7 +2201,7 @@ cam_capture_front(void)
 		 * (boot reads 0x200000) so try every combination with a 400 ms window -
 		 * at 15 fps a working clock moves the frame counter by ~6. */
 		static const uint32_t gates[] = { 0x300000, 0x200000, 0x100000, 0x0, 0x10300000 };
-		static const uint32_t qv[] = { 3, 1, 2, 0 };
+		static const uint32_t qv[] = { 4, 6, 7, 3, 1, 2, 0 };
 		uint32_t save_gate = rd(cmu + cam_s->mclk->gate);
 		for (unsigned g = 0; g < sizeof(gates) / sizeof(gates[0]); g++) {
 			for (unsigned t = 0; t < sizeof(qv) / sizeof(qv[0]); t++) {
