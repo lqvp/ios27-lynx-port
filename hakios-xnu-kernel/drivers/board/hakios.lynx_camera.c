@@ -546,7 +546,7 @@ static void
 mclk_on(const struct mclk_info *m)
 {
 	uint32_t qch_before = rd(cmu + m->qch), gate_before = rd(cmu + m->gate);
-	uint32_t gate = 3u << 20, qch = 4u;
+	uint32_t gate = 3u << 20, qch = 6u;
 
 	/* QCH truth: stock writes 0x4 (IGNORE_FORCE_PM_EN only) - the clock then ignores power management and always passes. ENABLE/CLOCK_REQ bits are for the request-driven path which stays idle in xnu. lynx_cam=6 probes four interpretations of the QCH/gate bits in one boot.
 	 * Variant 0 is the original guess. Variant 1 enables the QCH itself (bit 0),
@@ -569,6 +569,7 @@ mclk_on(const struct mclk_info *m)
 	 * leaves the boot-time mux/div alone: the only operations are clk_enable
 	 * (gate) and the DFTMUX enable, which is bit0 ENABLE of the QCH - our
 	 * 0x2 was CLOCK_REQ only, meaning the mclk was gated off entirely. */
+	rmw(cmu + 0x800, 0x30000000u, 0);              /* no CMU_TOP power management gating of clkcmu outputs */
 	rmw(cmu + m->mux, 7u, mclk_mux_sel);
 	rmw(cmu + m->div, 0x1fu, mclk_div_sel);
 	rmw(cmu + m->gate, (1u << 28) | (3u << 20), gate);
@@ -637,55 +638,6 @@ mclk_pinmux_on(const struct mclk_info *m)
 				}
 			}
 			lynx_tlog("lynx_cam: MCLK POSCTL trans %u of 20000 (must be nonzero)\n", tr);
-		}
-		/* mux parent 3 per the vclk LUT, div 15 for ~25-26.7 MHz, resample.
-		 * Also log whether PLL_SHARED2 is even running: its CON3 enable/stable. */
-		lynx_tlog("lynx_cam: shared2 con3 0x%x con0 0x%x shared1 con3 0x%x\n",
-		    rd(cmu + 0x1cc), rd(cmu + 0x1c0), rd(cmu + 0x1ac));
-		{
-			uint32_t smux = rd(cmu + m->mux), sdiv = rd(cmu + m->div);
-			rmw(cmu + m->mux, 7u, 3u);
-			rmw(cmu + m->div, 0x1fu, 15u);
-			wr(pins + m->bank, save & ~0xfu);
-			delay_for_interval(50, NSEC_PER_USEC);
-			uint32_t pv = rd(pins + m->bank + 4) & 1u, tr = 0;
-			for (unsigned i = 0; i < 20000; i++) {
-				uint32_t v = rd(pins + m->bank + 4) & 1u;
-				if (v != pv) {
-					tr++;
-					pv = v;
-				}
-			}
-			lynx_tlog("lynx_cam: MCLK mux3div15 trans %u\n", tr);
-			wr(cmu + m->mux, smux);
-			wr(cmu + m->div, sdiv);
-		}
-		/* Which clock (if any) can drive this pad: force-enable every CIS
-		 * clock 0..7 chain (mux oscclk, div0, gate both bits, qch 3) and
-		 * re-sample. A toggling config names the clock that owns the pad. */
-		for (uint32_t c = 0; c < 8; c++) {
-			uint32_t muxo = 0x1010 + c * 4, divo = 0x1814 + c * 4,
-			    gateo = 0x2038 + c * 4, qcho = 0x3004 + c * 4;
-			uint32_t sg = rd(cmu + gateo), sq = rd(cmu + qcho), sm = rd(cmu + muxo), sd = rd(cmu + divo);
-			rmw(cmu + muxo, 7u, 0u);
-			rmw(cmu + divo, 0x1fu, 0u);
-			wr(cmu + gateo, 0x300000u);
-			wr(cmu + qcho, 3u);
-			wr(pins + m->bank, (save & ~0xfu));
-			delay_for_interval(50, NSEC_PER_USEC);
-			uint32_t pv = rd(pins + m->bank + 4) & 1u, tr = 0;
-			for (unsigned i = 0; i < 20000; i++) {
-				uint32_t v = rd(pins + m->bank + 4) & 1u;
-				if (v != pv) {
-					tr++;
-					pv = v;
-				}
-			}
-			lynx_tlog("lynx_cam: MCLKSWEEP clk%u trans %u\n", c, tr);
-			wr(cmu + gateo, sg);
-			wr(cmu + qcho, sq);
-			wr(cmu + muxo, sm);
-			wr(cmu + divo, sd);
 		}
 		wr(pins + m->bank, save);
 	}
@@ -1748,7 +1700,7 @@ cam_clock_on(vm_offset_t cmu_csis)
 		rmw(cmu_csis + csis_gates[i], 3u << 20, 3u << 20);
 	}
 	for (unsigned int i = 0; i < sizeof(csis_qchs) / sizeof(csis_qchs[0]); i++) {
-		rmw(cmu_csis + csis_qchs[i], 2u, 2u);
+		rmw(cmu_csis + csis_qchs[i], 6u, 6u);
 	}
 	delay_for_interval(1000, NSEC_PER_USEC);
 	lynx_tlog("lynx_camcap: clocks: mux 0x%x->0x%x div 0x%x->0x%x gate 0x%x->0x%x user 0x%x->0x%x phywrap4/5 qch 0x%x/0x%x gates 0x%x/0x%x\n",
@@ -2200,7 +2152,7 @@ cam_capture_front(void)
 		/* Full sweep: gate bits x qch bits. CG_VAL/MANUAL polarity is unverified
 		 * (boot reads 0x200000) so try every combination with a 400 ms window -
 		 * at 15 fps a working clock moves the frame counter by ~6. */
-		static const uint32_t gates[] = { 0x300000, 0x200000, 0x100000, 0x0, 0x10300000 };
+		static const uint32_t gates[] = {  };
 		static const uint32_t qv[] = { 4, 6, 7, 3, 1, 2, 0 };
 		uint32_t save_gate = rd(cmu + cam_s->mclk->gate);
 		for (unsigned g = 0; g < sizeof(gates) / sizeof(gates[0]); g++) {
@@ -2220,7 +2172,7 @@ cam_capture_front(void)
 		wr(cmu + cam_s->mclk->qch, save_qch);
 		/* The gs201 vclk LUT proves stock's mux select is 3 (PLL_SHARED2_DIV2,
 		 * 400 MHz), not oscclk. Sweep the divider around 400/26=15.4. */
-		{
+		if (0) {
 			uint32_t save_mux = rd(cmu + cam_s->mclk->mux);
 			uint32_t save_div = rd(cmu + cam_s->mclk->div);
 			for (uint32_t d = 13; d <= 18; d++) {
@@ -2248,7 +2200,16 @@ cam_capture_front(void)
 			wr(pins + cam_s->mclk->bank, save_pin);
 		}
 	}
-	lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
+		{
+		uint8_t hist[10] = {0};
+		for (int i = 0; i < 10; i++) {
+			delay_for_interval(400, NSEC_PER_MSEC);
+			(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &hist[i], 1);
+		}
+		lynx_tlog("lynx_camcap: FC-RATE history %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x (400ms steps)\n",
+		    hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7], hist[8], hist[9]);
+	}
+lynx_tlog("lynx_camcap: stream readback %s0x%x, FIN strap %u, mclk mux/div 0x%x/0x%x\n",
 		    stream_ok ? "" : "unread ", stream, gpio_alive ? ((rd(gpio_alive + 0x24) >> 6) & 1) : 9,
 		    rd(cmu + mclk_front.mux), rd(cmu + mclk_front.div));
 		/* Dump registers where stock reads non-zero but the OSCS table never
@@ -2357,6 +2318,15 @@ cam_capture_front(void)
 		(void)hsi2c_read16v8(SENSOR_ADDR, 0x0005, &q0, 1);
 		lynx_tlog("lynx_camcap: pre-poll fc %02x; lanes: c50 %x d50 %x e50 %x; sysreg500 %x\n", q0,
 		    rd(phy + 0x1c50), rd(phy + 0x1d50), rd(phy + 0x1e50), rd(sysreg + 0x500));
+		lynx_tlog("lynx_camcap: link cfg rb: 04 %x 40 %x 44 %x 54 %x 64 %x 0c %x 600 %x 704 %x 690 %x 18 %x\n",
+		    rd(link + 0x4), rd(link + 0x40), rd(link + 0x44), rd(link + 0x54), rd(link + 0x64),
+		    rd(link + 0xc), rd(link + 0x600), rd(link + 0x704), rd(link + 0x690), rd(link + 0x18));
+		lynx_tlog("lynx_camcap: ebuf cfg rb: 14 %x 18 %x 1c %x 20 %x 24 %x 28 %x; wdma2k: 0 %x 4 %x a4 %x a8 %x\n",
+		    rd(ebuf + 0x14), rd(ebuf + 0x18), rd(ebuf + 0x1c), rd(ebuf + 0x20), rd(ebuf + 0x24), rd(ebuf + 0x28),
+		    rd(dma + 0x2000), rd(dma + 0x2004), rd(dma + 0x20a4), rd(dma + 0x20a8));
+		lynx_tlog("lynx_camcap: sysreg rb: 408 %x 40c %x 410 %x 414 %x 430 %x 488 %x 500 %x\n",
+		    rd(sysreg + 0x408), rd(sysreg + 0x40c), rd(sysreg + 0x410), rd(sysreg + 0x414),
+		    rd(sysreg + 0x430), rd(sysreg + 0x488), rd(sysreg + 0x500));
 		lynx_tlog("lynx_camcap: phy write-readback: c00 %x c04 %x c08 %x c34 %x c64 %x bias0 %x bias8 %x\n",
 		    rd(phy + 0x1c00), rd(phy + 0x1c04), rd(phy + 0x1c08), rd(phy + 0x1c34), rd(phy + 0x1c64),
 		    rd(phy + 0x1000), rd(phy + 0x1008));
