@@ -237,3 +237,24 @@ scales with xclk (div1 halves it) and that PLL_SHARED2 is actually running at
 ### State
 Sensor streams internally at full rate in ALL configurations. Receiver verified bit-exact in all testable registers. Power rails correct voltages and sequence. The remaining difference is in: exact ms-granularity power-up timing, or a non-register-visible analog/electrical domain. The output silence is total — nothing ever reaches the phy lanes.
 
+
+## 2026-12-21 — omamobile reference discovered (the authoritative prior art)
+
+**omamobile/omamobile device/cheetah/CAMERA-PLAN.md** documents the complete successful gs201 camera bring-up on the Pixel 7 Pro — same SoC camera block as lynx — including the EXACT "sensor streams but links receive nothing" symptom we hit, and its resolution. Key facts extracted (all [V] verified in their bring-up):
+
+1. **CAM3b.3's silence was the wrong link, not a missing step.** For cheetah: ultrawide on link 2 (slaves 2+3 as a 4-lane pair), main on link 1 C-PHY, front link 0, tele link 4. For lynx the imx787 main is D-PHY 2-lane on link 1 (verified from our dtbo+captures).
+2. **PHY reset: each slave's bit in CSIS sysreg 0x500 must be SET before any access to that slave's lane registers — a slave held in reset hangs the bus.** We write 0x500 = 0x12 (bits 1+4), verified.
+3. **DVFS is mandatory: at the boot-time 67 MHz the link reports ECC/CRC/overflow errors per line; 400 MHz runs clean.** Our cam_dvfs_vote400 applies 400 during streaming (verified by the restore-to-67000 log).
+4. **Routing: SC_CON0-2 (sysreg 0x408/40c/410) at 0 means WDMA gets frame/line syncs but NO PIXEL DATA; any non-zero value lets it through. EBUF must be bypassed (control bit 0) — programming it as stock does stalls the stream before the first frame start.** NOTE: we program the ebuf as stock does — tested the bypass, no change (expected since our failure is upstream at the link input).
+5. **The link config composition: CSI_EN + (lanes-1)<<8 + interleave 3<<10 + f13 2<<13 (+C-PHY bit 21 for cphy). Common control written LAST. Channel config: dataformat 7:2, pixel mode 13:12 (quad=2), VC 20:16, unused channels datatype 0x3f parked on VC 15.** Their working imx386 D-PHY setup matches the truth capture structure we replicate.
+6. **WDMA: format 7 = RAW10 packed as on the bus, width in resolution reg, stride rounded to 64 bytes, channel control 0xf83 to start.** Matches ours.
+7. **Stock feeds sensors the 24.576 MHz oscillator directly, not a PLL tap** — confirms our mux0 choice.
+8. Their sensor settings extraction tool `tools/extract-camera-data` produces per-sensor bin files from the stock HAL — the same approach as our kprobe capture replay.
+9. **Embedded-data lines cause ERR_WRONG_CONFIG once per frame — harmless.**
+10. The gs201-csis.c / phy-gs201-mipi-dcphy-rx.c drivers in omamobile/linux-omamobile are the authoritative reference implementations (already mirrored in re/upstream/omarchy-linux-camera).
+
+### Remaining delta for lynx imx787 specifically
+Every register-level item omamobile documents is verified in our implementation. The lynx main sensor differs from cheetah's: Sony imx787 D-PHY 2-lane vs Samsung S5KGN1 C-PHY. The output silence persists with: exact stock replayed sensor init (streams internally at design rate), bit-exact receiver config vs stock live reads, correct clocks/power/reset/timing. The remaining untested omamobile-derived candidates: none — their register-level facts are all replicated. The gap is consistent with a power-sequencing analog detail specific to the imx787 module (its rails include the SLG51002 programmable PMIC whose exact soft-start/ramp behavior we replicate only at the voltage-selector level) or a sensor-internal state the register interface doesn't expose.
+
+### Reproduction path for a future investigator
+Everything needed is in this repo: the sensor replay blob, the capture tooling (kprobe scripts), the stock-comparison probes (lwprobe/sensrd), the kernel driver with all verified values, and this document. The next step would require either imx787 internal documentation, a logic analyzer on the MIPI lanes, or the Pixel 7a's exact power-up timing measured at the rail level.
