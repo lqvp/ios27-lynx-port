@@ -311,3 +311,17 @@ to `/fw/bdwlan.elf` in the reference driver — the phone's real bdwlan.elf
 small image. Without it the firmware exchange never completes ("HAS NOT GOT
 THROUGH", no scan). bdwlan.elf must never be committed — it lives in
 out-lynx27/fw-real/ and inside the generated root26 images only.
+
+## UFS native driver (2026-12-21, lynx)
+
+- `drivers/hakios.lynx_ufs.c` — the gs201 exynos-ufs read path: the controller the
+  bootloader leaves at 0x14700000 (HCE on, DP=1, its transfer list still registered) is
+  taken over the way ufshc.c does on Qualcomm, but the list/descriptors live in the
+  kernel's own memory (gs201 UFS is dma-coherent, no sysmmu in its path; cache upkeep is
+  explicit around every descriptor touch). `ufs_native=1` enables it; at boot it reads the
+  GPT of LUN 0 as proof and says the last partition's name.
+- The probe: `drivers/hakios.lynx_ufsprobe.c`, boot-arg `ufs_probe=1` — dumps
+  CAP/VER/HCS/UTRLBA — showed the controller intact.
+- `tools/usb_net_linux.py` — usb_net=1/usb_blk=1 host bridge for Linux: usbdevfs direct
+  (no cdc_acm needed): SLIP NAT (phone 10.0.2.15) + HBLK block backing
+  (HAKIOS_BLK_IMAGE, e.g. /dev/sdb1 raw). Ported from tools/usb_net_win.py.
