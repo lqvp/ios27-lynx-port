@@ -256,3 +256,11 @@ adopted from the reference); backlight=1 is read-only observe — that was the
 dim screen.
 
 **lynxrun progress**: tools/lynxrun.c prints MB-sent progress now.
+
+## wifi=N meaning on lynx (2026-12-21)
+`wifi=N` in hakios.lynx_wifi.c is the number of bring-up steps to run — wifi=7
+for the full sequence. The upstream `wifi=1`/`wifi_step` messages in wifi.c
+apply to the redwood/WCN6750 AHB shape only; on lynx `hakios_wifi_init` always
+returns early ("for a phone whose board.dts lists wifi-wcn6750") and the radio
+is driven entirely by the lynx driver. wifi=1 on lynx runs only step 1 — the
+radio never comes up.
