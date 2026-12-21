@@ -428,3 +428,24 @@ Any large lookup data added to this kernel needs the attribute.
 This also means the earlier "link config never written in session captures"
 conclusion was an artifact of the decimal/hex misdecode: the writes were in
 cold.txt all along.
+
+## 2026-12-21 later — replay crashes the kernel; bisect in progress
+
+The full 12,689-write verbatim replay crashes the kernel: the log stops
+immediately after "PHY on" when the replay begins (the loader's return timer
+is independent of kernel state, so a normal-looking return proves nothing).
+
+Progress-instrumented run: death happens between entries 256 and 511 —
+still in the low config region (writes around 0x824/0xf04/0x2000-0x3700/0x4000+
+LUT uploads), NOT in the 0x8000+ shadow region as first suspected. The zone
+includes DMA-context enable writes carrying stock's stale IOVAs (entries
+367-376) and the start of the huge lookup-table uploads at 0x4000+.
+
+Fine-grained (every-8-entries) instrumentation is in testing to pinpoint
+the exact faulting write.
+
+Test-infrastructure wins in the same round:
+- root26-hw.apfs (8 MB) boots the kernel fine for camera tests: transfer time
+  drops from ~2-4 min (stall-prone) to 0.1 s — use SYSIMG=root26-hw.apfs.
+- The clang -O2 dead-strip trap cost several builds before it was found:
+  any large static array in this kernel needs __attribute__((used)).
