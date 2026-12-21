@@ -283,3 +283,17 @@ hpbtfw21.tlv + hpnv21.bin from the phone's factory firmware into FW dir.
 Their verified args: configs/lynx-darwin27.args (wifi=5!, metal=1, fb_hz=90,
 backlight=2 bl_level=500, no cpus=, no loader_return_after — RETURN_AFTER is
 compiled into lynxld at build time instead).
+
+## 2026-12-21 — lynxld cmdline hard limit is 400 bytes (the ERR cmdline failure)
+
+`lynxld.c` line ~333: `if (p->cmd_len == 0 || p->cmd_len > 400 || ...) fail("cmdline")` —
+the loader REFUSES TO BOOT with cmdlines over 400 bytes, printing only
+`ERR cmdline` to ramoops before dying. This is why fastboot boot produced a
+dead-black phone with no USB: the loader ran (its banner is in ramoops) but
+never reached usb_up. The reference port's verified args are 458 chars — too
+long for OUR lynxld (theirs may differ). Do NOT relax the check in mkimg; trim
+the args instead. Diagnostic method: after any dead boot, boot android and read
+`/sys/fs/pstore/console-ramoops-0` IMMEDIATELY (before a cold powercycle wipes
+DRAM) — the loader log is there. Also: a boot that looks dead may be running —
+fastboot boot → phone vanishes from USB for the whole kernel run (minutes);
+judge failure only after lynxrun's own timeout or 5+ minutes.
