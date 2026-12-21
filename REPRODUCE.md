@@ -264,3 +264,22 @@ apply to the redwood/WCN6750 AHB shape only; on lynx `hakios_wifi_init` always
 returns early ("for a phone whose board.dts lists wifi-wcn6750") and the radio
 is driven entirely by the lynx driver. wifi=1 on lynx runs only step 1 — the
 radio never comes up.
+
+## 2026-12-21 — reference-port adoption (hackios-lynx-27.2)
+
+The reference port is a complete apply-and-build package, not just patches:
+`scripts/apply-to-hakios.sh` onto a clean `oosexgang/hakios-xnu-kernel`
+checkout at commit e72c3ed (branch common; needs full history, shallow clones
+lack it). Their kernel builds at /tmp/xnu-12377-hakios (XNU_SRC), deps at
+xnu-12377-hakios-deps. Gotchas hit: host tool `replacecontents.c` needs a
+strlcat shim on glibc<2.38 (inline shim added to the assembled copy); the lx
+objects in a copied deps directory are STALE for the new tree (delete
+build/ath11k/{out,obj,gen} before rebuilding or kernel link fails on phantom
+symbols); their mkimg-lynx.py allows a 900-byte cmdline (ours capped at 400 —
+patched copy in use) but has no `--extend` (ours does — needed when the lz4
+blob overruns the stock boot kernel area). BT firmware for lynxld:
+hpbtfw21.tlv + hpnv21.bin from the phone's factory firmware into FW dir.
+
+Their verified args: configs/lynx-darwin27.args (wifi=5!, metal=1, fb_hz=90,
+backlight=2 bl_level=500, no cpus=, no loader_return_after — RETURN_AFTER is
+compiled into lynxld at build time instead).
