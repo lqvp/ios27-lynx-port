@@ -361,3 +361,40 @@ module dependents), unbind/bind of lwis platform devices failed (device
 naming). This remains the single piece of stock traffic never observed, but
 the per-register evidence has matched everywhere we can compare, so its
 information value is speculative.
+
+## 2026-12-21 final — the complete branch evidence and the software boundary
+
+Branch experiment results (all with the fully corrected implementation):
+- Main (imx787, C-PHY link1): sensor streams internally at exactly 30 fps
+  (FC-RATE history increments 12 frames/400ms), phy lane writes verified
+  sticking (readback 0x1450/0x82b8/0x1503 exact), companion chip fully
+  replayed (2036 transactions), DVFS 533 confirmed, FRM_CNT all zero.
+- Front (imx712, D-PHY link4): sensor model ID correct, init applied, but
+  the frame counter never even starts (fc reads constant 0xff) — the front
+  fails EARLIER than the main, at sensor-start itself, so it cannot isolate
+  the receiver question; it does confirm the failure is not imx787-specific.
+
+What this establishes: with both sensors failing despite completely verified
+sensor writes, correct power/clock/config, and a bit-exact receiver setup,
+the remaining cause is systematic and host-side, but invisible at the
+register interface level: candidates are (a) boot-time probe initialization
+writes in lwis that no capture method can observe (rmmod blocked by module
+dependencies, unbind/bind fails), (b) microsecond-order timing or electrical
+properties of the power/clock lane ramp that software cannot instrument,
+or (c) a hardware-signal-level detail (lane mapping at the board level,
+ULPS exit) not visible in any register.
+
+Software-only verification is exhausted: every register-level element that
+can be observed has been verified bit-exact against stock or corrected and
+re-tested. Further progress needs either oscilloscope/logic-analyzer
+measurement of the actual lanes or Sony/imx787 internal documentation.
+
+## Parallel deliverables completed in the same kernel
+- cpu_boost: the UI lag root cause was no cpufreq — all clusters sat at the
+  bootloader's ~1 GHz. boot-arg cpu_boost=1 votes MIF 3172, CPUCL0 1803,
+  CPUCL1 1999, CPUCL2 2252 MHz (stock's battery-limited ceiling; the
+  firmware clamps anything higher). Source: omamobile cheetah CPUFREQ-PLAN.
+- Wi-Fi join verified end-to-end (WPA2 handshake, frames both ways) with
+  the correct flag set: wifi_join=1 wifi_fullcopy=1 wifi_lx=2 wifi_sysmmu=0
+  wifi_lowmem=2 wifi_rddm=0 — the flag reconstruction cost two cycles and is
+  now documented in REPRODUCE.md.
