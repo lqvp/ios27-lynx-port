@@ -297,3 +297,17 @@ the args instead. Diagnostic method: after any dead boot, boot android and read
 DRAM) — the loader log is there. Also: a boot that looks dead may be running —
 fastboot boot → phone vanishes from USB for the whole kernel run (minutes);
 judge failure only after lynxrun's own timeout or 5+ minutes.
+
+## 2026-12-21 — reference wifi needs real bdwlan.elf + USB2 PHY wake in lynxld
+
+Two reference-port fixes found by ramoops triage: (1) the reference lynxld is
+built USB3 by default; USB3 does not enumerate on the relay host — it needs the
+USB2 PHY wake fix (clear GUSB2PHYCFG.SUSPHY/ENBLSLPM before every endpoint
+command, CMD timeout 100ms — commit da17fc7 in hakios-devices-lynx) plus
+USB_GADGET_HS_ONLY (`USB2=1 sh build.sh --usb2`). (2) ath11k's board.bin maps
+to `/fw/bdwlan.elf` in the reference driver — the phone's real bdwlan.elf
+(60016 bytes, sha256 b53d73d7...) differs from the board.bin we had been using
+(same length, different hash) and MUST be pulled from /vendor/firmware into the
+small image. Without it the firmware exchange never completes ("HAS NOT GOT
+THROUGH", no scan). bdwlan.elf must never be committed — it lives in
+out-lynx27/fw-real/ and inside the generated root26 images only.
