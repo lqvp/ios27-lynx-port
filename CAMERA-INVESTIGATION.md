@@ -449,3 +449,52 @@ Test-infrastructure wins in the same round:
   drops from ~2-4 min (stall-prone) to 0.1 s — use SYSIMG=root26-hw.apfs.
 - The clang -O2 dead-strip trap cost several builds before it was found:
   any large static array in this kernel needs __attribute__((used)).
+
+## 2026-12-21 evening — the replay saga and what it proved
+
+A full day of iterative replay refinement on device, and the structural
+picture is now exact:
+
+1. **The bid1 io-space is a multi-block concatenation, not link-flat.**
+   Writes past 0x4000 hit other blocks. The 0x4000-0x8000 region crashes
+   the kernel (another unclocked block); skipping it lets the replay run
+   into the thousands. The 0x8000+ region is per-frame-active in stock
+   (it is the output path: DMA frame contexts at 0x9800+ with exact
+   width/height/stride/stride matching the sensor mode) but the first
+   write there (0xa000=1, a DMA context enable) also crashes ours —
+   consistent with the output block needing clocks we do not enable.
+
+2. **The lo-only replay (everything below 0x4000 incl. the CSI decode
+   table uploads) completes cleanly** — kernel survives, tables
+   programmed — and frames still do not flow. Sensor streams internally
+   (frame counter moving), INT_SRC stays zero: no packets reach the link.
+
+3. **The omamobile reference driver captures frames on cheetah with
+   only ~21 link writes and NO table uploads at all.** The massive stock
+   config is for Google's ISP-integrated path, not raw capture. The
+   tables are therefore probably not the blocker either.
+
+4. The remaining live suspects, in order:
+   a. the sensor never actually emits on the lanes (internal frame
+      counting does not prove emission),
+   b. phy lane/trio mapping or a phy enable bit outside the captured
+      register set,
+   c. clocking of the output path blocks,
+   d. a timing dependency invisible to register snapshots.
+
+5. **The sharpest remaining experiment** (not yet done): a live register
+   diff — read every link/phy/sysreg/wdma/CMU register on the stock
+   phone *during active streaming* (KernelSU devmem is unsafe for
+   unpowered blocks but these are powered then) and diff against our
+   post-init state. Every difference is a candidate bug. This is the one
+   comparison never performed.
+
+## Status of the rest of the driver work
+
+- Wi-Fi: join + WPA2 handshake confirmed with the correct cmdline
+  (wifi_join=1 wifi_fullcopy=1 wifi_lx=2 wifi_sysmmu=0 wifi_lowmem=2
+  wifi_rddm=0); the earlier join failure was a cmdline regression, not
+  driver.
+- cpu_boost implemented (SET-only fire-and-forget ACPM DVFS votes,
+  1803/1999/2252 MHz) — the fix for the UI lag; verification pending.
+- GPU, touch, display, BT scan, IMU all previously verified working.
