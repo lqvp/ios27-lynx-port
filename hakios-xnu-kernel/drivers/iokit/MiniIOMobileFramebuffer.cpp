@@ -266,21 +266,6 @@ static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
 /* boot-arg fb_fps (1, the default): a line a second while something moves, the frames shown in it ("fps:") */
 static TUNABLE(uint32_t, gFps, "fb_fps", 1);
 
-/* Panel surface tracking for Mali HakiosGPU submission gate (LynxGPU.cpp) */
-static uint32_t gShownSurface;
-static volatile uint32_t gFBPresented, gFBPresentedSurface, gFBShown;
-extern "C" uint32_t hakios_fb_shown_surface(void);
-extern "C" void *hakios_fb_shown_event(void);
-extern "C" void hakios_fb_swap_state(uint32_t *presented, uint32_t *presented_surface, uint32_t *shown);
-uint32_t hakios_fb_shown_surface(void) { return gShownSurface; }
-void *hakios_fb_shown_event(void) { return (void *) &gShownSurface; }
-void
-hakios_fb_swap_state(uint32_t *presented, uint32_t *presented_surface, uint32_t *shown)
-{
-	*presented = gFBPresented;
-	*presented_surface = gFBPresentedSurface;
-	*shown = gFBShown;
-}
 /*
  * Flipping (boot-arg fb_flip, 1 by default where the board names the pipe the firmware scans its framebuffer out through,
  * soc: [display] scanout_pipe, ctl0; board: [screen] flip_region). Written into the one buffer the panel is read from,
@@ -2635,8 +2620,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	fLastFrame = began;
-	gFBPresented = swapWord(swap, SWAP_ID);
-	gFBPresentedSurface = swapWord(swap, SWAP_SURFACE(0));
 	report = fSwapsShown < 8;
 	if (report) {
 		printf("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
@@ -2799,10 +2782,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				PE_initialize_console(NULL, kPEReleaseScreen);
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
-			gShownSurface = sid;
 			drawLayer(s, src, dst);
-			gShownSurface = 0;
-			thread_wakeup((event_t) &gShownSurface);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			/*
 			 * Every layer above goes over this one by its alpha (premultiplied), as the display's planes do: the window
@@ -2829,9 +2809,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	} else if (flipTo != FLIP_NONE) {
 		flipShow(flipTo);
 	}
-	gShownSurface = (scanned != NULL) ? swapWord(swap, SWAP_SURFACE(0)) : 0;
-	gFBShown = swapWord(swap, SWAP_ID);
-	thread_wakeup((event_t) &gShownSurface);
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
 
