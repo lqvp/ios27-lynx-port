@@ -212,3 +212,13 @@ before the device reappears.
 - Read camera-block registers only when the block is powered and clocked,
   one register per access on first probe — reading an unpowered gs201
   block aborts the SoC.
+
+## Relay operations gotchas (2026-12-21)
+
+- USB device node permissions on the relay vary per enumeration (group
+  `adbusers` vs acl): passwordless sudo exists — use `sudo -n fastboot` /
+  run the whole test as root when user-mode tools come up empty.
+- `adb devices` can be empty while lsusb shows the phone in MTP+debug:
+  restart the adb server; if the phone shows "charging+debug" (4ee7) it
+  may actually be powered off charging — check the screen.
+- `autofire.sh` on the relay waits for fastboot and fires a test once.
