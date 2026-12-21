@@ -328,11 +328,70 @@ loader_log_line(const char *line)
 	__builtin_arm_wsr64("DAIF", daif);
 }
 
+/*
+ * ramoops mirror: the log continuously in the reserved ramoops console buffer (0xfd3ff000 in lynx's
+ * FDT, the one the loader's own log.c writes). A run that hangs or dies before loader_return leaves
+ * its log here all the same: /sys/fs/pstore/console-ramoops-0 after the next Android boot. The buffer
+ * is circular, the oldest character at hdr[1] when it has wrapped; what the loader said before the
+ * kernel started is kept by appending after it.
+ */
+#define RAMOOPS_PHYS    0xfd3ff000ULL
+#define RAMOOPS_CAP     0x40000u
+static volatile uint32_t *ramoops_hdr;
+static volatile uint8_t  *ramoops_data;
+static uint32_t ramoops_at;
+static uint32_t ramoops_total;
+static bool     ramoops_wrapped;
+
+static void
+ramoops_mirror_init(void)
+{
+	extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+	vm_offset_t m = ml_io_map(RAMOOPS_PHYS, 12 + RAMOOPS_CAP + 64);
+
+	if (m == 0) {
+		return;
+	}
+	ramoops_hdr = (volatile uint32_t *)m;
+	ramoops_data = (volatile uint8_t *)(m + 12);
+	if (ramoops_hdr[0] == 0x43474244u && ramoops_hdr[2] > 0 && ramoops_hdr[2] < RAMOOPS_CAP) {
+		ramoops_at = ramoops_hdr[2];            /* after the loader's own log */
+		ramoops_total = ramoops_hdr[2];
+	}
+}
+
+/* In hv_wdt_pet (normal thread context): the header current, and the cache's copy of it all in DRAM. */
+static void
+ramoops_mirror_flush(void)
+{
+	uint32_t size;
+
+	if (ramoops_hdr == NULL) {
+		return;
+	}
+	size = ramoops_total < RAMOOPS_CAP ? ramoops_total : RAMOOPS_CAP;
+	ramoops_hdr[1] = ramoops_wrapped ? ramoops_at : 0;
+	ramoops_hdr[2] = size;
+	ramoops_hdr[0] = 0x43474244u;
+	for (uintptr_t p = (uintptr_t)ramoops_hdr & ~63UL; p < (uintptr_t)ramoops_hdr + 12 + RAMOOPS_CAP + 64; p += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
 static void
 loader_log_put_locked(char c)
 {
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
+	}
+	if (ramoops_data != NULL) {
+		ramoops_data[ramoops_at] = (uint8_t)c;
+		if (++ramoops_at == RAMOOPS_CAP) {
+			ramoops_at = 0;
+			ramoops_wrapped = true;
+		}
+		ramoops_total++;
 	}
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
@@ -979,6 +1038,7 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	uint64_t deadline;
 
 	hv_wdt_feed();
+	ramoops_mirror_flush();
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
 	} else {
@@ -1000,6 +1060,7 @@ static void
 hv_wdt_pet_init(void)
 {
 	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
+	ramoops_mirror_init();
 	hv_wdt_call = thread_call_allocate(hv_wdt_pet, NULL);
 	hv_wdt_pet(NULL, NULL);
 }

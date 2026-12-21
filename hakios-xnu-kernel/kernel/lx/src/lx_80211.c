@@ -2571,6 +2571,16 @@ lx_station_offer(void)
 	}
 	memcpy(boundary.address, radio->wiphy->perm_addr, ETH_ALEN);
 	lx_os_station(&boundary);
+	{
+		static const uint16_t freqs[3] = { 2412, 2437, 2462 };
+		struct hakios_sta_scan s;
+		bzero(&s, sizeof(s));
+		memcpy(s.frequencies, freqs, sizeof(freqs));
+		s.frequency_count = 3;
+		int serr = station_scan(radio, NULL, 0, true, &s);
+		lx_tell("lx: boot 3-ch passive scan returned %d (heard=%u frames=%u)\n",
+		    serr, radio->heard_count, radio->frames);
+	}
 	return (0);
 }
 

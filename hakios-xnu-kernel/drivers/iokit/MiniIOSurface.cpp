@@ -204,6 +204,14 @@ surfaceMemoryWriteBack(const void * from, vm_size_t bytes)
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
+void
+MiniIOSurfaceFlushCache(MiniIOSurface * surface)
+{
+	if (surface != NULL && surface->kpixels != NULL && surface->info.allocSize != 0) {
+		surfaceMemoryWriteBack(surface->kpixels, (vm_size_t) surface->info.allocSize);
+	}
+}
+
 /* (what it costs, for sysctl kern.hakios.gpu_memory: locks that found the GPU's drawing newer than the cache, those of
  * them that had to wait for the GPU, and the time they waited) */
 static uint64_t gSurfaceLockSyncs, gSurfaceLockWaits, gSurfaceLockWaited;
@@ -3165,7 +3173,25 @@ IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, vo
 IOReturn
 IOSurfaceRootUserClient::trapUnlock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
 {
-	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3, false);
+	const uint32_t sid = (uint32_t) (uintptr_t) p1, options = (uint32_t) (uintptr_t) p2;
+
+	if (!(options & kSurfaceLockReadOnly)) {
+		struct minisurf_client_ref * ref;
+		MiniIOSurface * s = NULL;
+
+		IOLockLock(gSurfaceLock);
+		ref = findRef(sid, false);
+		if (ref != NULL && ref->surface != NULL) {
+			s = ref->surface;
+			s->retain();
+		}
+		IOLockUnlock(gSurfaceLock);
+		if (s != NULL) {
+			MiniIOSurfaceFlushCache(s);
+			s->release();
+		}
+	}
+	return lockCommon(sid, options, (user_addr_t) (uintptr_t) p3, false);
 }
 
 /*

@@ -265,6 +265,22 @@ swapQueue(void)
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
 /* boot-arg fb_fps (1, the default): a line a second while something moves, the frames shown in it ("fps:") */
 static TUNABLE(uint32_t, gFps, "fb_fps", 1);
+
+/* Panel surface tracking for Mali HakiosGPU submission gate (LynxGPU.cpp) */
+static uint32_t gShownSurface;
+static volatile uint32_t gFBPresented, gFBPresentedSurface, gFBShown;
+extern "C" uint32_t hakios_fb_shown_surface(void);
+extern "C" void *hakios_fb_shown_event(void);
+extern "C" void hakios_fb_swap_state(uint32_t *presented, uint32_t *presented_surface, uint32_t *shown);
+uint32_t hakios_fb_shown_surface(void) { return gShownSurface; }
+void *hakios_fb_shown_event(void) { return (void *) &gShownSurface; }
+void
+hakios_fb_swap_state(uint32_t *presented, uint32_t *presented_surface, uint32_t *shown)
+{
+	*presented = gFBPresented;
+	*presented_surface = gFBPresentedSurface;
+	*shown = gFBShown;
+}
 /*
  * Flipping (boot-arg fb_flip, 1 by default where the board names the pipe the firmware scans its framebuffer out through,
  * soc: [display] scanout_pipe, ctl0; board: [screen] flip_region). Written into the one buffer the panel is read from,
@@ -1718,9 +1734,10 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
-	int32_t px0 = job->px0, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
+	int32_t px0 = job->px0, px1 = job->px1, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 	bool timely = scanWaitRows(y0 > 0 ? y0 : 0, y1, job->target);
+	int32_t last_src_y = -1;
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -1795,6 +1812,48 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			for (int32_t x = cx0; x < cx1; x++) {
 				to[x] = over(from[fColumn[x]], to[x]);
 			}
+		} else if (px0 == cx0 && px1 == cx1 && sw % 25 == 0 && sw / 25 * 24 == cx1 - cx0) {
+			/* 1125 to 1080: each group of 25 source pixels contributes its first 24. */
+			const uint32_t *src = from + sx;
+			if (blendRow != NULL) {
+				int32_t src_y = sy + (int32_t) ((int64_t) (y - py0) * sh / (py1 - py0));
+				if (src_y != last_src_y) {
+					uint32_t *dst = blendRow;
+					for (int32_t x = cx0; x < cx1; x += 24, src += 25, dst += 24) {
+						memcpy(dst, src, 24 * sizeof(*src));
+					}
+					last_src_y = src_y;
+				}
+				memcpy(to + cx0, blendRow, (size_t) (cx1 - cx0) * sizeof(*to));
+			} else {
+				for (int32_t x = cx0; x < cx1; x += 24, src += 25) {
+					memcpy(to + x, src, 24 * sizeof(*src));
+				}
+			}
+		} else if (blendRow != NULL) {
+			/* Stage scaled row in L1-cached blendRow, cache duplicate source rows, burst-copy to panel FB. */
+			int32_t src_y = sy + (int32_t) ((int64_t) (y - py0) * sh / (py1 - py0));
+			uint32_t n = (uint32_t) (cx1 - cx0);
+			if (src_y != last_src_y) {
+				const uint32_t * __restrict col = fColumn + cx0;
+				uint32_t * __restrict out = blendRow;
+				uint32_t i = 0;
+				for (; i + 4 <= n; i += 4) {
+					uint32_t p0 = from[col[i]];
+					uint32_t p1 = from[col[i + 1]];
+					uint32_t p2 = from[col[i + 2]];
+					uint32_t p3 = from[col[i + 3]];
+					out[i] = p0;
+					out[i + 1] = p1;
+					out[i + 2] = p2;
+					out[i + 3] = p3;
+				}
+				for (; i < n; i++) {
+					out[i] = from[col[i]];
+				}
+				last_src_y = src_y;
+			}
+			memcpy(to + cx0, blendRow, (size_t) n * sizeof(*to));
 		} else {
 			for (int32_t x = cx0; x < cx1; x++) {
 				to[x] = from[fColumn[x]];
@@ -2194,8 +2253,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (cx1 <= cx0 || cy1 <= cy0) {
 		return;
 	}
-	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
-	if (filter && fBlendRowSize < (uint32_t) sw) {
+	/* (row staging / blending buffer: room for max(sw, panel span), for every thread that draws rows) */
+	uint32_t needRow = (uint32_t) sw > (uint32_t) (cx1 - cx0) ? (uint32_t) sw : (uint32_t) (cx1 - cx0);
+	if (fBlendRowSize < needRow) {
 		if (fBlendRow != NULL) {
 			IODelete(fBlendRow, uint32_t, fBlendRowSize);
 		}
@@ -2204,7 +2264,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 				IODelete(fHelperBlend[i], uint32_t, fBlendRowSize);
 			}
 		}
-		fBlendRowSize = (uint32_t) sw;
+		fBlendRowSize = needRow;
 		fBlendRow = IONew(uint32_t, fBlendRowSize);
 		for (unsigned i = 0; i + 1 < fThreads; i++) {
 			fHelperBlend[i] = IONew(uint32_t, fBlendRowSize);
@@ -2575,6 +2635,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	fLastFrame = began;
+	gFBPresented = swapWord(swap, SWAP_ID);
+	gFBPresentedSurface = swapWord(swap, SWAP_SURFACE(0));
 	report = fSwapsShown < 8;
 	if (report) {
 		printf("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
@@ -2737,7 +2799,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				PE_initialize_console(NULL, kPEReleaseScreen);
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			gShownSurface = sid;
 			drawLayer(s, src, dst);
+			gShownSurface = 0;
+			thread_wakeup((event_t) &gShownSurface);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			/*
 			 * Every layer above goes over this one by its alpha (premultiplied), as the display's planes do: the window
@@ -2764,6 +2829,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	} else if (flipTo != FLIP_NONE) {
 		flipShow(flipTo);
 	}
+	gShownSurface = (scanned != NULL) ? swapWord(swap, SWAP_SURFACE(0)) : 0;
+	gFBShown = swapWord(swap, SWAP_ID);
+	thread_wakeup((event_t) &gShownSurface);
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
 

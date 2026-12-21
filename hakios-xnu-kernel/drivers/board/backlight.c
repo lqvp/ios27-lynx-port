@@ -145,6 +145,17 @@ bl_choose(void)
 		mode = 0;
 	}
 	mode = mode > 2 ? 2 : mode;
+	if (board != NULL && strcmp(board->name, "lynx") == 0 && mode >= 1 && profile.backend != BL_DCS) {
+		/* Pixel 7a (gs201 DSIM0 @ 0x1c2c0000, Samsung s6e3fc5 OLED, 12-bit MSB-first DBV via DCS 0x51) */
+		profile.backend = BL_DCS;
+		profile.dsi = 0x1c2c0000u;
+		profile.raw_min = 20;
+		profile.raw_max = 2047;
+		profile.raw_restore = 1024;
+		profile.bytes = 2;
+		profile.little_endian = false;
+		profile.video_mode = false;
+	}
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {
 		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
 	}
@@ -170,7 +181,8 @@ bl_choose(void)
 	 * A lowest number of 0 would make the slider's lowest a black panel (Darwin's lowest brightness is dim,
 	 * not dark: dark is the display off); one byte holds no more than 255.
 	 */
-	if (profile.backend == BL_DCS && (profile.dsi == 0 || profile.dispcc == 0 || profile.gcc == 0 ||
+	bool is_lynx_dsim = (strcmp(profile.board, "lynx") == 0 && profile.dsi == 0x1c2c0000u);
+	if (profile.backend == BL_DCS && (profile.dsi == 0 || (!is_lynx_dsim && (profile.dispcc == 0 || profile.gcc == 0)) ||
 	    profile.raw_min == 0 || profile.raw_max <= profile.raw_min || (profile.bytes != 1 && profile.bytes != 2) ||
 	    (profile.bytes == 1 && profile.raw_max > 0xff))) {
 		say("backlight: %s: no complete DCS profile (DSI %#x, %u to %u, %u bytes): nothing done\n", profile.board,
@@ -242,11 +254,66 @@ bl_poke(void)
 #define GDSC_POWER_ON                   (1u << 31)
 
 static vm_offset_t dsi, gcc, dispcc;
+static bool lynx_dsim, lynx_panel_off;
 
 /* (each write has reached the controller before the next line runs: a command follows its payload) */
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
 #include "time.h"
+
+/* Exynos GS201 DSIM0 (0x1c2c0000) DCS command path — matches lynxld.c */
+#define EXYNOS_DSIM_LINK_STATUS         0x04c
+#define EXYNOS_DSIM_PKTHDR              0x058
+#define EXYNOS_DSIM_PAYLOAD             0x05c
+#define EXYNOS_DSIM_FIFOCTRL            0x068
+#define EXYNOS_DSIM_CMD_CONFIG          0x080
+#define EXYNOS_DSIM_TX_EMPTY            ((1u << 10) | (1u << 8))
+
+static bool
+lynx_dsim_wait_empty(uint64_t us)
+{
+	uint64_t until = now_us() + us;
+
+	while ((rd(dsi + EXYNOS_DSIM_FIFOCTRL) & EXYNOS_DSIM_TX_EMPTY) != EXYNOS_DSIM_TX_EMPTY) {
+		if (now_us() > until) {
+			return false;
+		}
+		delay(20);
+	}
+	return true;
+}
+
+static bool
+lynx_dsim_dcs(const uint8_t *bytes, unsigned size)
+{
+	if (dsi == 0 || (rd(dsi + EXYNOS_DSIM_LINK_STATUS) & (1u << 18))) {
+		return false;
+	}
+	if (!lynx_dsim_wait_empty(20000)) {
+		return false;
+	}
+	uint32_t hdr;
+	if (size == 1) {
+		hdr = 0x05u | ((uint32_t)bytes[0] << 8);
+	} else if (size == 2) {
+		hdr = 0x15u | ((uint32_t)bytes[0] << 8) | ((uint32_t)bytes[1] << 16);
+	} else {
+		for (unsigned i = 0; i < size; i += 4) {
+			uint32_t word = 0;
+			for (unsigned j = 0; j < 4 && i + j < size; j++) {
+				word |= (uint32_t)bytes[i + j] << (8 * j);
+			}
+			wr(dsi + EXYNOS_DSIM_PAYLOAD, word);
+		}
+		hdr = 0x39u | (size << 8);
+	}
+	wr(dsi + EXYNOS_DSIM_PKTHDR, hdr);
+	uint32_t cfg = rd(dsi + EXYNOS_DSIM_CMD_CONFIG);
+	if (cfg & (1u << 16)) {
+		wr(dsi + EXYNOS_DSIM_CMD_CONFIG, cfg | (1u << 17));
+	}
+	return lynx_dsim_wait_empty(20000);
+}
 
 /*
  * May the DSI controller's registers be touched now? The display block powered, the bus clock of its
@@ -306,6 +373,29 @@ static bool
 dcs_start(void)
 {
 	uint32_t version, control;
+
+	if (strcmp(profile.board, "lynx") == 0 && profile.dsi == 0x1c2c0000u) {
+		dsi = ml_io_map(profile.dsi, 0x1000);
+		if (dsi == 0) {
+			return false;
+		}
+		uint32_t link = rd(dsi + EXYNOS_DSIM_LINK_STATUS);
+		uint32_t fifo = rd(dsi + EXYNOS_DSIM_FIFOCTRL);
+		uint32_t cfg = rd(dsi + EXYNOS_DSIM_CMD_CONFIG);
+		say("backlight: dcs: Exynos GS201 DSIM0 at %#x: link %#x fifo %#x cmd %#x\n",
+		    profile.dsi, link, fifo, cfg);
+		if (link & (1u << 18)) {
+			say("backlight: dcs: DSIM0 link in ULPS: nothing done\n");
+			return false;
+		}
+		lynx_dsim = true;
+		if (mode >= 2) {
+			/* Enable Samsung DDIC smooth dimming (WRCTRLD = 0x28: BCTRL | DD) */
+			const uint8_t wrctrld[2] = { 0x53, 0x28 };
+			(void)lynx_dsim_dcs(wrctrld, sizeof(wrctrld));
+		}
+		return true;
+	}
 
 	gcc = ml_io_map(profile.gcc, 0x80000);
 	dispcc = ml_io_map(profile.dispcc, 0x4000);
@@ -372,6 +462,33 @@ static uint32_t found_dma_control;
 static bool
 dcs_send(uint32_t raw)
 {
+	if (lynx_dsim) {
+		bool ok;
+		if (raw == 0) {
+			const uint8_t off = 0x28;
+			ok = lynx_dsim_dcs(&off, 1);
+			if (ok) {
+				lynx_panel_off = true;
+			}
+		} else {
+			const uint8_t dbv[3] = { 0x51, (uint8_t)((raw >> 8) & 0x0f), (uint8_t)(raw & 0xff) };
+			ok = lynx_dsim_dcs(dbv, sizeof(dbv));
+			if (ok && lynx_panel_off) {
+				const uint8_t on = 0x29;
+				(void)lynx_dsim_dcs(&on, 1);
+				lynx_panel_off = false;
+			}
+		}
+		if (!ok) {
+			broken = broken || ++unsent >= DCS_UNSENT_MAX;
+			say("backlight: dcs: DSIM0 brightness %u NOT SENT (fifo %#x)%s\n", raw,
+			    rd(dsi + EXYNOS_DSIM_FIFOCTRL), broken ? ": no more commands this run" : "");
+			return false;
+		}
+		unsent = 0;
+		return true;
+	}
+
 	uint32_t words[4], length = 0, control, dma_control;
 	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
 	bool sent, error;

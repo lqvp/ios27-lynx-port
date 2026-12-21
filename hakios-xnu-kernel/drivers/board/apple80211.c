@@ -161,17 +161,18 @@ struct apple80211_scan_result {
 	uint8_t elements[1024];
 };
 
-/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
+/* ASSOCIATE (20): 656 bytes in Darwin 27; auth_lower and auth_upper widened to 32-bit, shifting the fields after mode by +4 */
 struct apple80211_assoc {
 	uint32_t version;
-	uint16_t mode, auth_lower, auth_upper, unused_0;
+	uint16_t mode, unused_0;
+	uint32_t auth_lower, auth_upper;
 	uint32_t ssid_length;
 	uint8_t ssid[32];
 	uint8_t bssid[6], unused_1[2];
 	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: the key (from 64 hex digits) */
 	uint16_t key_flags, key_index;
 	uint8_t key[64];
-	uint8_t rest[0x250 - 0x88];
+	uint8_t rest[0x290 - 0x8c];
 };
 
 #define CIPHER_PMK              6
@@ -225,8 +226,8 @@ struct apple80211_link_changed {
 	uint8_t unused_3[4];
 };
 
-_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
-    "the association request as Darwin 16.5 has it");
+_Static_assert(sizeof(struct apple80211_assoc) == 656 && offsetof(struct apple80211_assoc, key) == 0x4c,
+    "the association request as Darwin 27.2 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as Darwin 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as Darwin 16.5 has it");
@@ -701,6 +702,9 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	 * Refused here, with the reason said, rather than handed to the station as WPA2 with a passphrase: it would scan, find
 	 * the network cannot be joined that way and give back only "failed", after leaving the network joined before.
 	 */
+	hakios_say("apple80211: join req: len=%u ver=%u mode=%u auth=%#x/%#x ssid_len=%u key_ver=%u key_len=%u key_cipher=%u\n",
+	    request->req_len, asked->version, asked->mode, asked->auth_lower, asked->auth_upper, asked->ssid_length,
+	    asked->key_version, asked->key_length, asked->key_cipher);
 	if ((refused = auth_refused(asked->auth_upper)) >= 0) {
 		hakios_say("apple80211: A JOIN OF %s IS REFUSED (authentication %#x): %s; the station joins WPA2 networks with a "
 		    "passphrase\n", auth_unbuilt[refused].name, asked->auth_upper, auth_unbuilt[refused].why);
@@ -993,13 +997,13 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	error = !is_set ? get(request) : suser(kauth_cred_get(), NULL) != 0 ? EPERM : set(request, what, sizeof(what));
 	note(request, is_set, error);
 	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
+	if (said < 120 || request->req_type == 20 || request->req_type == 21 || request->req_type == 22) {
 		said++;
-		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
-		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
-		    EOPNOTSUPP ? "REFUSED\n" : "");
+		hakios_say("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s%s", who, is_set ? "sets" : "gets", request->req_type,
+		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered" : error ==
+		    EOPNOTSUPP ? "REFUSED" : "error", error != 0 && error != EOPNOTSUPP ? "\n" : "\n");
 		if (error != 0 && error != EOPNOTSUPP) {
-			printf("error %d\n", error);
+			hakios_say("apple80211:   error %d\n", error);
 		}
 	}
 	return error;
