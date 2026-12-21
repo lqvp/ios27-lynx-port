@@ -222,3 +222,37 @@ before the device reappears.
   restart the adb server; if the phone shows "charging+debug" (4ee7) it
   may actually be powered off charging — check the screen.
 - `autofire.sh` on the relay waits for fastboot and fires a test once.
+
+## 2026-12-21 afternoon — wifi key layout, ramoops mirror, memory wall
+
+**Wi-Fi IPv4 root cause found.** Darwin 27's assoc ioctl struct is 656 bytes
+(auth_lower/upper widened to 32-bit, key at 0x4c); the tree carried the Darwin
+16.5 layout (592 bytes, key at 0x48). Every join misread the WPA2 key by 4
+bytes — association succeeds but the 4-way handshake dies after message 2,
+which is exactly what the logs showed ("2 messages of the handshake", 71 tx /
+4 rx). Fixed by adopting qkuz/hackios-lynx-27.2's patch; that repo is a
+differential reference port of the same upstream and most of its kernel patch
+applies cleanly (see memory note for what does not).
+
+**ramoops mirror.** osfmk/arm64/loader_return.c now mirrors every kernel log
+character into the reserved ramoops console buffer (0xfd3ff000) continuously,
+ring after 256KB, header+cache flushed every hv_wdt_pet (10s). A run that
+hangs or dies before loader_return still leaves its log in
+/sys/fs/pstore/console-ramoops-0 after the next Android boot — verified on
+hardware (273KB recovered). Caveat: survives warm resets; a long power-press
+cold boot may lose DRAM.
+
+**Memory is the systemic wall.** wired ~4.9GB of the 5.9GB window is the
+resident system image itself; available declines 522→294MB over 415s.
+Widgets killed by runningboardd (namespace 20 code 0x3e9), resprings, and the
+600s-run death are all consistent with exhaustion. Paths: Documentation/
+ram-budget.md scenario D pruning (~3.1GB image → 2.8GB free), or flash boot
+(root_apfs=ufs_darwin ufs=2 bootcpu=7, needs a 'darwin' GPT partition —
+darwin-write.py refuses to create it, writes only after heavy identity
+checks).
+
+**backlight=2** drives the panel brightness for real (Exynos DSIM DCS path
+adopted from the reference); backlight=1 is read-only observe — that was the
+dim screen.
+
+**lynxrun progress**: tools/lynxrun.c prints MB-sent progress now.
