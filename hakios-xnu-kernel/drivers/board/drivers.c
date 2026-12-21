@@ -34,7 +34,8 @@ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void lynx_mali_init(void);               /* bsd/dev/board/hakios.lynx_mali.c */
-extern void lynx_wifi_init(void);               /* bsd/dev/board/hakios.lynx_wifi.c */
+extern void lynx_wifi_init(void);
+extern void lynx_ufs_probe(void);              /* bsd/dev/board/hakios.lynx_ufsprobe.c */               /* bsd/dev/board/hakios.lynx_wifi.c */
 extern void lynx_trusty_init(void);             /* bsd/dev/board/hakios.lynx_trusty.c */
 extern void lynx_aoc_init(void);                /* bsd/dev/board/hakios.lynx_aoc.c */
 extern void lynx_amp_init(void);                /* bsd/dev/board/hakios.lynx_amp.c */
@@ -135,6 +136,7 @@ hakios_drivers_init(void)
 	lynx_battery_init();          /* boot-arg lynx_battery=1: the MAX77759 gauge and charger (it returns unless asked) */
 	lynx_bt_init();               /* boot-arg lynx_bt=1: the WCN6740 Bluetooth UART transport (it returns unless asked) */
 	lynx_camera_init();           /* boot-arg lynx_cam=N: the camera sensors' power-and-identify probe (it returns unless asked) */
+	lynx_ufs_probe();             /* boot-arg ufs_probe=1: a read-only look at the exynos UFS controller */
 	lynx_power_init();            /* Pixel 7a power-off and restart; used only when the machine halts */
 	lynx_acpm_cpu_boost();        /* boot-arg cpu_boost=1: vote the clusters up from the bootloader's ~1 GHz */
 	if (CONFIG_BACKLIGHT) {
