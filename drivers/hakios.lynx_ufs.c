@@ -87,9 +87,13 @@
 
 extern boolean_t pmap_valid_address(uint64_t addr);
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern void lynx_tlog(const char *format, ...) __printflike(1, 2);
 
 #define UFSHC_PHYS          (hc_at)             /* where the loader says the controller is (its SoC file's platform { } ufs) */
 #define UFSHC_SIZE          0x3000
+#define LYNX_UFS_VENDOR     0x14701100ULL      /* exynos vendor-specific registers (gs201-ufs.dtsi's second range) */
+#define LYNX_V_UTRL_NEXUS   0x40               /* per-tag: the command is a SCSI one (1) or not -- set before ringing */
+static volatile uint32_t *hc_vendor;           /* mapped in ufshc_probe on lynx; NULL elsewhere */
 
 /* UFSHCI registers (JESD223). 0x38..0x48, the UIC error codes, clear when read: never read here. */
 #define UFSHC_CAP           0x00
@@ -182,6 +186,9 @@ static uint32_t hc_lun_mask = 1;                /* the logical units reads may g
 static bool hc_usable;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
+#define LYNX_ABL_BASE       0xf8800000ULL      /* reserved-memory abl@f8800000, 32 MB, no-map: low memory the controller can DMA */
+#define LYNX_ABL_LIST_PA    (LYNX_ABL_BASE + 0x410000)   /* past the bootloader's own list at 0xf8c02000, plenty of room */
+#define LYNX_ABL_DATA_PA    (LYNX_ABL_BASE + 0x440000)   /* past the 65 KB list+ucd area at +0x410000 */
 static bool hc_own_area;                        /* the list/descriptors are this kernel's own memory (lynx):
                                                    the caches see them, so every touch needs cache upkeep */
 static vm_offset_t hc_own_va;                   /* ... its virtual address */
@@ -230,7 +237,7 @@ hc_say(const char *format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	printf("%s", line);
+	lynx_tlog("%s", line);   /* printf misses the log mirror here in the driver's boot-time slot: tlog doesn't */
 	strlcpy(hc_kept[hc_kept_count++ % KEPT_LINES], line, sizeof(hc_kept[0]));
 }
 
@@ -684,6 +691,11 @@ hc_ring(struct hc_slot *s)
 	    hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
 	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
 	if (ok) {
+		if (hc_vendor != NULL) {
+			/* exynos: the host looks at this per-tag bit to know the command is a SCSI one; without it the
+			 * doorbell rings and nothing is ever done (the failure this line exists for) */
+			hc_vendor[LYNX_V_UTRL_NEXUS / 4] |= bit;
+		}
 		hc_write(UFSHC_UTRLDBR, bit);
 	}
 	ml_set_interrupts_enabled(istate);
@@ -1269,9 +1281,16 @@ ufshc_flush(uint8_t lun)
 static const char *
 hc_uefi_slot0(uint8_t *upiu, uint32_t *dw0)
 {
-	uint64_t ucd = (uint64_t)hc_uefi_list[5] << 32 | hc_uefi_list[4];
+	uint64_t ucd;
 	volatile const uint8_t *u;
 
+	if (hc_uefi_list == NULL) {
+		*dw0 = 0;
+		memset(upiu, 0, 32);
+		upiu[16] = 0x28;    /* READ(10): the guess the callers' prints make of it */
+		return NULL;        /* lynx: nothing of UEFI's is inspectable, and nothing was in flight (checked before) */
+	}
+	ucd = (uint64_t)hc_uefi_list[5] << 32 | hc_uefi_list[4];
 	*dw0 = hc_uefi_list[0];
 	if (ucd < hc_uefi_map_pa || ucd + 32 > hc_uefi_map_pa + hc_uefi_map_size) {
 		return "UEFI's command descriptor is not where it was";
@@ -1433,6 +1452,10 @@ ufshc_switch_in(bool prove)
 
 		hc_is_in = hc_read(UFSHC_IS);
 		hc_cnr_in = hc_read(UFSHC_UTRLCNR);
+		if (hc_own_area && hc_is_in != 0) {
+			hc_write(UFSHC_IS, hc_is_in);     /* sticky bits are cleared by writing them back: start with a clean slate */
+			hc_say("ufs: native: IS %08x cleared before the switch\n", hc_is_in);
+		}
 		hc_write(UFSHC_UTRLRSR, 0);
 		for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLRSR) & 1) && hc_us_since(t) < 5000;) {
 			__builtin_arm_yield();
@@ -1640,6 +1663,9 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		return false;
 	}
 	hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
+	if (hc_own_area && hc_vendor == NULL) {
+		hc_vendor = (volatile uint32_t *)ml_io_map_unmappable((vm_offset_t)LYNX_UFS_VENDOR, 0x200, VM_WIMG_WCOMB);
+	}
 	cap = hc_read(UFSHC_CAP);
 	ver = hc_read(UFSHC_VER);
 	hcs = hc_read(UFSHC_HCS);
@@ -1685,7 +1711,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		no = "no 64-bit addressing";
 	} else if (is & IS_FATAL) {
 		no = "an error status";
-	} else if (base != loader->uefi_lo || baseu != loader->uefi_hi) {
+	} else if (base != hc_loader.uefi_lo || baseu != hc_loader.uefi_hi) {
 		no = "the transfer list is not the one the loader noted as UEFI's";
 	} else if (db != 0) {
 		no = "a request in flight";
@@ -1733,13 +1759,25 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		if (i >= 1 && i <= slots) {
 			vm_offset_t data = 0;
 
-			if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
-			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			if (hc_own_area) {
+				/* the same reason as the list: low memory, laid out after it; 31 of 256 KB fit in the carve */
+				uint64_t pa = LYNX_ABL_DATA_PA + (uint64_t)(i - 1) * round_page(hc_slot_buffer);
+				data = ml_io_map_unmappable((vm_offset_t)pa, (vm_size_t)round_page(hc_slot_buffer), VM_WIMG_WCOMB);
+				if (data != 0) {
+					s->data_pa = pa;
+				}
+			} else if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
+			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+				s->data_pa = kvtophys(data);
+			}
+			if (data == 0) {
 				hc_say("ufs: native: not used: no memory for the slots' buffers\n");
 				return false;
 			}
+			if (hc_own_area) {
+				hc_say("ufs: native: slot %u buffer mapped (%llx)\n", i, (unsigned long long)LYNX_ABL_DATA_PA + (unsigned long long)(i - 1) * round_page(hc_slot_buffer));
+			}
 			s->data = (uint8_t *)data;
-			s->data_pa = kvtophys(data);
 			FlushPoC_DcacheRegion(data, hc_slot_buffer);
 		}
 		hc_make_tur(&c, 0, (uint8_t)i);
@@ -1837,14 +1875,65 @@ lynx_ufshc_begin(void)
 	if (hc_usable) {
 		return true;
 	}
-	if (kmem_alloc_contig(kernel_map, &area, round_page(area_size), PAGE_MASK, 0, 0,
-	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		hc_say("ufs: native: not used: no memory for the list\n");
+	/* low memory the controller's DMA reaches: the ABL reserved carve (the bootloader's own list lived in it);
+	 * the kernel never manages it (no-map), so nothing else can take the pages */
+	hc_say("ufs: native: step 1: mapping the ABL carve at %llx (%u bytes)\n", LYNX_ABL_LIST_PA, area_size);
+	area = ml_io_map_unmappable((vm_offset_t)LYNX_ABL_LIST_PA, (vm_size_t)round_page(area_size), VM_WIMG_WCOMB);
+	if (area == 0) {
+		hc_say("ufs: native: not used: the ABL carve does not map\n");
 		return false;
 	}
+	hc_say("ufs: native: step 2: carve mapped at %lx; probing the bootloader's own list memory first\n", area);
+	{
+		/* 0xf8c02000: what the controller pointed at when we found it. If reading it faults, low memory
+		 * is not for us at all and the next line never prints */
+		vm_offset_t bl = ml_io_map_unmappable((vm_offset_t)0xf8c02000ULL, PAGE_SIZE, VM_WIMG_WCOMB);
+		if (bl != 0) {
+			volatile uint32_t *w = (volatile uint32_t *)bl;
+			hc_say("ufs: native: step 3: the bootloader's list reads: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+		} else {
+			hc_say("ufs: native: step 3: the bootloader's list memory does not map\n");
+		}
+	}
+	{
+		/* the bootloader's command descriptor at 0xf8c84100 (its list's slot-0 UCD pointer): the exact bytes
+		 * of a command this controller accepted, to compare formats with */
+		vm_offset_t ucdm = ml_io_map_unmappable((vm_offset_t)0xf8c84000ULL, PAGE_SIZE, VM_WIMG_WCOMB);
+		if (ucdm != 0) {
+			volatile const uint8_t *u = (volatile const uint8_t *)(ucdm + 0x100);
+			hc_say("ufs: native: the bootloader's UCD at f8c84100: %02x %02x %02x %02x %02x %02x %02x %02x "
+			    "%02x %02x %02x %02x %02x %02x %02x %02x\n", u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+			    u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+			hc_say("ufs: native:   cdb: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", u[16], u[17], u[18],
+			    u[19], u[20], u[21], u[22], u[23], u[24], u[25]);
+		}
+		/* the vendor register window at 0x14701100: what the bootloader left in it */
+		vm_offset_t vs = ml_io_map_unmappable((vm_offset_t)0x14701100ULL, 0x200, VM_WIMG_WCOMB);
+		if (vs != 0) {
+			volatile uint32_t *v = (volatile uint32_t *)vs;
+			hc_say("ufs: native: vendor regs: txprdt %08x rxprdt %08x cnt1us %08x utrl_nexus %08x utmrl_nexus %08x\n",
+			    v[0x00 / 4], v[0x04 / 4], v[0x0c / 4], v[0x40 / 4], v[0x44 / 4]);
+			hc_say("ufs: native: vendor regs: sw_rst %08x reorder %08x apbclk %08x burst %08x gpio %08x clkstop %08x misc %08x\n",
+			    v[0x50 / 4], v[0x60 / 4], v[0x68 / 4], v[0x6c / 4], v[0x70 / 4], v[0xb0 / 4], v[0xb4 / 4]);
+		}
+	}
+	hc_say("ufs: native: step 4: zeroing the carve, one dword at a time\n");
+	{
+		volatile uint32_t *z = (volatile uint32_t *)area;
+		for (uint32_t i = 0; i < area_size / 4; i++) {
+			if ((i & 0xfff) == 0) {
+				hc_say("ufs: native: zeroing at +%x\n", i * 4);
+			}
+			z[i] = 0;
+		}
+	}
+	hc_say("ufs: native: step 5: carve zeroed\n");
+	FlushPoC_DcacheRegion(area, (size_t)round_page(area_size));
+	hc_say("ufs: native: step 6: carve flushed\n");
 	bzero(&l, sizeof(l));
 	l.hc_pa = LYNX_UFS_PHYS;
-	l.area_pa = kvtophys(area);
+	l.area_pa = LYNX_ABL_LIST_PA;
 	l.area_size = area_size;
 	l.ucd_offset = ucd_off;
 	l.ucd_size = LYNX_UCD_SIZE;
@@ -1876,10 +1965,23 @@ lynx_ufs_begin(void)
 	int e;
 
 	if (!PE_parse_boot_argn("ufs_native", &on, sizeof(on)) || on == 0) {
+		printf("ufs: native: not asked for (ufs_native=%u)\n", on);
 		return;
 	}
+	printf("ufs: native: ufs_native=1: taking the controller over\n");
+	lynx_tlog("ufs: native: TLOG taking the controller over\n");
 	if (!lynx_ufshc_begin()) {
 		return;
+	}
+	/* on the boards this driver came from ufs.c maps the units and switches in; here the proof does it itself */
+	ufshc_set_luns(1);       /* LUN 0: the main storage */
+	{
+		int sw = ufshc_switch_in(true);
+
+		if (sw != 0) {
+			hc_say("ufs: native: switch-in returns %d\n", sw);
+			return;
+		}
 	}
 	if (kmem_alloc_contig(kernel_map, &page_va_tmp, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
 		page = (uint8_t *)page_va_tmp;

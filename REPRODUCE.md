@@ -325,3 +325,17 @@ out-lynx27/fw-real/ and inside the generated root26 images only.
 - `tools/usb_net_linux.py` — usb_net=1/usb_blk=1 host bridge for Linux: usbdevfs direct
   (no cdc_acm needed): SLIP NAT (phone 10.0.2.15) + HBLK block backing
   (HAKIOS_BLK_IMAGE, e.g. /dev/sdb1 raw). Ported from tools/usb_net_win.py.
+
+## UFS native driver — status as of the nexus experiment (2026-12-21 evening)
+
+Reached: takeover completes, the list switches in at low memory (the ABL carve at
+0xf8c10000, reserved-memory `abl@f8800000`), all 31 slot buffers map, and then the proof
+TEST UNIT READY never completes: doorbell stays 1 for 10 s, IS stays 0, no error anywhere.
+Ruled out: DMA address width (same failure at low memory), descriptor format (decoded the
+bootloader's own UTRD at 0xf8c02000 — same layout), cache maintenance, the IS sticky bits
+(cleared), and the exynos UTRL_NEXUS_TYPE per-tag SCSI bit (written before every ring,
+no change). The controller accepts the list but never executes: everything now points at
+the UniPro link layer — the link is up enough for DP=1 but commands never reach the device,
+so either hibern8 or a link state the bootloader left that needs a DME-level wake. Next
+step: study what ufs-exynos does for link startup (hibern8 exit) and replicate the minimal
+subset.
