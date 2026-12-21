@@ -11,6 +11,8 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <machine/machine_routines.h>
+
+extern void lynx_tlog(const char *fmt, ...) __printflike(1, 2);
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -402,4 +404,36 @@ lynx_acpm_dvfs_get_rate(uint32_t domain, uint32_t *rate_khz, uint32_t reply[4])
 		*rate_khz = reply[1];
 	}
 	return e;
+}
+
+/* Without a cpufreq driver every cluster idles at the bootloader level
+ * (~1.2/0.9-1.2/1.0-1.1 GHz - omamobile CPUFREQ-PLAN section 1), which is the
+ * desktop-class UI lag users see. The firmware owns voltages and clamps every
+ * request to its own limits, so voting stock's battery-current-limited levels
+ * (little 1803, mid 1999, big 2252 MHz) is the safe ceiling. cpu_boost=0 opts out. */
+void
+lynx_acpm_cpu_boost(void)
+{
+	uint32_t boost = 1;
+	static const struct { uint32_t domain, khz; const char *name; } votes[] = {
+		{ 0, 3172000, "MIF" },
+		{ 2, 1803000, "CPUCL0" },
+		{ 3, 1999000, "CPUCL1" },
+		{ 4, 2252000, "CPUCL2" },
+	};
+	uint32_t reply[4] = { 0, 0, 0, 0 };
+
+	/* Explicit opt-in only: the acpm mailbox must never be touched on boards
+	 * that do not have one, and the lynx images pass cpu_boost=1. */
+	if (!PE_parse_boot_argn("cpu_boost", &boost, sizeof(boost)) || !boost) {
+		return;
+	}
+	for (unsigned int i = 0; i < sizeof(votes) / sizeof(votes[0]); i++) {
+		int err = lynx_acpm_dvfs_set_rate(votes[i].domain, votes[i].khz, reply);
+		uint32_t got = 0;
+
+		(void)lynx_acpm_dvfs_get_rate(votes[i].domain, &got, reply);
+		lynx_tlog("lynx_acpm: cpu boost %s want %u kHz, readback %u kHz (err %d)\n",
+		    votes[i].name, votes[i].khz, got, err);
+	}
 }

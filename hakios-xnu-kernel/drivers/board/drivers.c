@@ -42,6 +42,7 @@ extern void lynx_battery_init(void);            /* bsd/dev/board/hakios.lynx_bat
 extern void lynx_bt_init(void);                 /* bsd/dev/board/hakios.lynx_bt.c */
 extern void lynx_camera_init(void);             /* bsd/dev/board/hakios.lynx_camera.c */
 extern void lynx_power_init(void);              /* bsd/dev/board/hakios.lynx_power.c */
+extern void lynx_acpm_cpu_boost(void);           /* bsd/dev/board/hakios.lynx_acpm.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -93,6 +94,7 @@ hakios_drivers_init(void)
 	}
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
 
+
 	/* the processor */
 	if (CONFIG_QCOM_SCMI_PERF) {
 		hakios_scmi_perf_init();  /* firmware performance levels and limits */
@@ -134,6 +136,7 @@ hakios_drivers_init(void)
 	lynx_bt_init();               /* boot-arg lynx_bt=1: the WCN6740 Bluetooth UART transport (it returns unless asked) */
 	lynx_camera_init();           /* boot-arg lynx_cam=N: the camera sensors' power-and-identify probe (it returns unless asked) */
 	lynx_power_init();            /* Pixel 7a power-off and restart; used only when the machine halts */
+	lynx_acpm_cpu_boost();        /* boot-arg cpu_boost=1: vote the clusters up from the bootloader's ~1 GHz */
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */
 	}
