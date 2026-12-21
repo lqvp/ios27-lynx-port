@@ -117,7 +117,8 @@ disables subsystems (a wrong value cost a full verification cycle once):
 | Sensors/AoC | `aoc=3` | Full AoC + USF sensor path |
 | Bluetooth | `lynx_bt=1` | H4BC transport + scan |
 | Touch/battery/backlight | `lynx_touch=1 lynx_battery=1 backlight=1 battmgr=1` | |
-| Camera (diagnostic only) | `cam_sensor=1` with `cam=0 lynx_camcap=0` | capture does not work — see CAMERA-INVESTIGATION.md |
+| Camera (diagnostic only) | `lynx_camcap=1 cam_sensor=0` with `cam=0` | capture does not work — see CAMERA-INVESTIGATION.md |
+| CPU performance | `cpu_boost=1` | Votes the clusters to 1803/1999/2252 MHz out of the bootloader's ~1 GHz — without it the UI is unusably slow. SET-only fire-and-forget, no MIF vote (response-channel transactions that early can hang boot). |
 | Run length | `loader_return_after=600` | seconds of userspace before the kernel hands the phone back to the loader/Android. The lynxld binary bakes a small default (15 s) — far too short for Wi-Fi, which needs minutes for firmware load + join + net tests. |
 
 The loader (lynxld) prepends its own baked-in defaults
