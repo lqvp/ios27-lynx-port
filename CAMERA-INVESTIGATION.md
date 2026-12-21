@@ -321,3 +321,43 @@ frame counters.
   carry the link id (1 for link1). NOTE the interpretation is uncertain: the
   other muxes sit at 7 (nonzero) which by omamobile's rule already passes
   pixels, so this may be a no-op either way — the test distinguishes.
+
+### 2026-12-21 night — test verdicts and the companion-chip branch
+
+Test results (all with sensor streaming internally at full rate, fc 26-30fps):
+- cphy (DVFS 533 + INT_SRC fixes): silence. lanes 0/0/0, frame data zero.
+- cphy2 (+ lanes-off/200us ordering): silence.
+- cphy3 (+ SC_CON1=link-id nonzero): silence.
+- cphy4 (+ FRM_CNT channel counters): **FRM_CNT ch0-3 all zero; dma vcnt 0;
+  intsrc 0/0** — the measurement itself was valid all along: NOTHING reaches
+  the link. The phy lane +0x50 register concern was moot.
+
+Exhausted-and-proven sensor side:
+- The boot-time sensor writes (cold init at stock boot, 354 transactions)
+  contain ZERO registers missing from the session replay — sensor write
+  coverage is complete, boot vs session.
+- The mode is confirmed in the sensor itself: LLP 0x4ac0=19136 matches the
+  extraction, CSI mode 2 (3 trios), RAW10.
+
+The one remaining never-replayed traffic: the LC898129 companion chip at
+0x24 on the main camera bus — 2036 writes at stock boot (11.4-13.4s) BEFORE
+the sensor init. Analysis: 2002 of them are the identical 2-byte [40-00]
+transaction at ~1ms intervals — a status poll waiting for the chip to boot,
+not a firmware upload. The meaningful transactions are few (~30): a 6-byte
+init command, several f1-xx/80-00 writes, a final 6-byte config. Whether the
+sensor module's CSI output depends on the companion chip is unknown; the
+cheetah evidence (telephoto streams without its SEM1215SA driven) argues
+against, but lynx's main module is different hardware. EXPERIMENT: replay
+the full transaction stream before sensor init (implemented in kernel commit
+"replay LC898129 companion-chip boot transactions").
+
+Also queued in the same test kernel: trio lane write readback verification
+(writes to slave1 lanes at phy+0x1c04/0x1c0c/0x1c64/0x1d04/0x1e04 — the
+TIME_CON0 readback anomaly 0x12e vs written 0x9 is unexplained and may mean
+the writes do not stick).
+
+The probe-time init capture attempt failed twice: rmmod impossible (many
+module dependents), unbind/bind of lwis platform devices failed (device
+naming). This remains the single piece of stock traffic never observed, but
+the per-register evidence has matched everywhere we can compare, so its
+information value is speculative.
