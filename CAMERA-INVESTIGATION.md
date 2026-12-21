@@ -398,3 +398,33 @@ measurement of the actual lanes or Sony/imx787 internal documentation.
   the correct flag set: wifi_join=1 wifi_fullcopy=1 wifi_lx=2 wifi_sysmmu=0
   wifi_lowmem=2 wifi_rddm=0 — the flag reconstruction cost two cycles and is
   now documented in REPRODUCE.md.
+
+## 2026-12-21 late — the cold-capture breakthrough
+
+The 104 MB cold capture (cold.txt, 663k io events from the first-ever camera
+session after boot) was re-decoded with the correct format (io kprobe entries:
+off/val in DECIMAL). Ground truth extracted:
+
+- **Stock writes ~990 distinct offsets in the link's own 64k aperture at
+  session init.** Our handwritten config covered ~60 control registers.
+- **The CSI protocol engine's decode/timing tables upload through the
+  index/data port pairs at 0xc64/0xc68 (and the shadow bank at 0x8c6c/0x8c70),
+  825 iterations each** — without these the link cannot decode a single packet.
+  This is the prime suspect for the total silence with every control register
+  verified correct.
+- cmn IS written once per session: 0x204e01 to bid1 (the main link) at
+  698.078s — exactly the value we write, confirming that part.
+- The full ordered sequence (12,689 writes incl. the first frame cycle, with
+  inter-write delays >1.5ms preserved) was extracted into a replay blob and
+  the driver now replays it verbatim at link start (cam_link_replay).
+
+**Build trap found and fixed: clang -O2 with xnu's flags silently dead-strips
+large static const arrays even when referenced through runtime-indexed loops —
+the 101 kB replay blob never made it into the kernel object (the preprocessed
+source had it, the object did not; section __const totalled 7.5 kB).
+`__attribute__((used))` forces emission (object grew exactly 101 kB).**
+Any large lookup data added to this kernel needs the attribute.
+
+This also means the earlier "link config never written in session captures"
+conclusion was an artifact of the decimal/hex misdecode: the writes were in
+cold.txt all along.
