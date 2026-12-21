@@ -112,7 +112,7 @@ disables subsystems (a wrong value cost a full verification cycle once):
 
 | Subsystem | Working values | Notes |
 |---|---|---|
-| Wi-Fi | `wifi=7 wifi_keep=1 wifi_delay=27 wifi_aspm=1` | `wifi` is a step count clamped at 7 — `wifi=1` powers the chip up and straight back off. The DMA pool overlap bug is fixed in the driver; do NOT pass `wifi_direct_pa` — the defaults are the safe verified ones. |
+| Wi-Fi | `wifi=7 wifi_keep=1 wifi_delay=27 wifi_aspm=1 wifi_sysmmu=0 wifi_lowmem=2 wifi_fullcopy=1 wifi_rddm=0 wifi_lx=2 wifi_join=1` | `wifi` is a step count clamped at 7 — `wifi=1` powers the chip up and straight back off. **`wifi_join=1` is what actually drives the association — without it the firmware runs but no scan/join is ever issued** (cost a full verification cycle). Do NOT pass `wifi_direct_pa=0xfa800000` with the GPU on — it overlaps the panel framebuffer and the display writes corrupt the firmware memory (the historic ~400-frame stall); the driver defaults are the safe region. |
 | GPU (Mali) | `mali_keep=1 mali_hctl=1 starbite=1` | The GPU driver keys off `mali*` args, NOT `gpu=` (that one is the adreno/msm arg and does nothing on lynx). `mali_keep=1` runs the bring-up to step 6 and starts the LynxMaliGPU service. |
 | Sensors/AoC | `aoc=3` | Full AoC + USF sensor path |
 | Bluetooth | `lynx_bt=1` | H4BC transport + scan |
@@ -130,7 +130,7 @@ cmdline budget: 400 bytes.
 The canonical full-feature cmdline (used for the final verification image):
 
 ```
-hakios_kver=2.3.4-hakios-darwin27.3-gs201-lynx epoch=<unixtime> wifi=7 wifi_keep=1 wifi_delay=27 wifi_aspm=1 mali_keep=1 mali_hctl=1 starbite=1 aoc=3 adsp=0 battmgr=1 sound=0 cam=0 backlight=1 lynx_touch=1 lynx_battery=1 lynx_bt=1 loader_return_after=600 keep_words=lynx,cam
+hakios_kver=2.3.4-hakios-darwin27.3-gs201-lynx epoch=<unixtime> aoc=3 adsp=0 battmgr=0 sound=0 cam=0 backlight=1 lynx_battery=1 lynx_bt=1 lynx_bt_scan=8 lynx_touch=1 wifi=7 wifi_keep=1 wifi_delay=27 wifi_aspm=1 wifi_sysmmu=0 wifi_lowmem=2 wifi_fullcopy=1 wifi_rddm=0 wifi_lx=2 wifi_join=1 mali_keep=1 mali_hctl=1 starbite=1 loader_return_after=600 keep_words=lynx,wifi,aoc
 ```
 
 ## 3. Running a test boot (machine attached to the phone)
