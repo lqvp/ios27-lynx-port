@@ -406,7 +406,8 @@ lynx_acpm_dvfs_get_rate(uint32_t domain, uint32_t *rate_khz, uint32_t reply[4])
 	return e;
 }
 
-/* Without a cpufreq driver every cluster idles at the bootloader level
+/* MIF (domain 0) is a response channel and a vote that early can hang the
+ * IPC wait; the CPU clusters are fire-and-forget. Without a cpufreq driver every cluster idles at the bootloader level
  * (~1.2/0.9-1.2/1.0-1.1 GHz - omamobile CPUFREQ-PLAN section 1), which is the
  * desktop-class UI lag users see. The firmware owns voltages and clamps every
  * request to its own limits, so voting stock's battery-current-limited levels
@@ -416,7 +417,6 @@ lynx_acpm_cpu_boost(void)
 {
 	uint32_t boost = 1;
 	static const struct { uint32_t domain, khz; const char *name; } votes[] = {
-		{ 0, 3172000, "MIF" },
 		{ 2, 1803000, "CPUCL0" },
 		{ 3, 1999000, "CPUCL1" },
 		{ 4, 2252000, "CPUCL2" },
@@ -429,11 +429,11 @@ lynx_acpm_cpu_boost(void)
 		return;
 	}
 	for (unsigned int i = 0; i < sizeof(votes) / sizeof(votes[0]); i++) {
+		/* SET only: the GET is a response-channel transaction whose wait can
+		 * hang if the firmware has not brought the channel up yet this early. */
 		int err = lynx_acpm_dvfs_set_rate(votes[i].domain, votes[i].khz, reply);
-		uint32_t got = 0;
 
-		(void)lynx_acpm_dvfs_get_rate(votes[i].domain, &got, reply);
-		lynx_tlog("lynx_acpm: cpu boost %s want %u kHz, readback %u kHz (err %d)\n",
-		    votes[i].name, votes[i].khz, got, err);
+		lynx_tlog("lynx_acpm: cpu boost %s want %u kHz err %d\n",
+		    votes[i].name, votes[i].khz, err);
 	}
 }
